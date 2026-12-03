@@ -86,6 +86,7 @@ class FieldDefinition(Base):
     options: Mapped[dict] = mapped_column(JSONB, default=dict)
     validation: Mapped[dict] = mapped_column(JSONB, default=dict)
     is_system: Mapped[bool] = mapped_column(Boolean, default=False)
+    entity_id: Mapped[int | None] = mapped_column(ForeignKey("entities.id"), nullable=True, index=True)
 
 
 class TicketTypeDefinition(Base):
@@ -155,6 +156,9 @@ class TicketTemplateUsage(Base):
 class TicketType(StrEnum):
     INCIDENT = "INCIDENT"
     REQUEST = "REQUEST"
+    PROBLEM = "PROBLEM"
+    CHANGE = "CHANGE"
+    DEMAND = "DEMAND"
 
 
 class ListProfile(Base):

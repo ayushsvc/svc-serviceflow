@@ -27,6 +27,7 @@ import NotificationBell from "./components/NotificationBell";
 import InvitationAccept from "./components/InvitationAccept";
 import UserManagementPanel from "./components/UserManagementPanel";
 import { AttachmentItem, revokePreview, unsentCount, uploadItems } from "./lib/attachments";
+import { formatTicketTypeLabel } from "./lib/ticketTypes";
 
 type TokenPair = { access_token: string; refresh_token: string };
 type TicketListColumn = "id" | "title" | "status" | "priority" | "opened_at" | "requester_name" | "requester_active" | "requester_vip" | "flagged" | "assignee_id" | "ttr_due_at";
@@ -193,6 +194,7 @@ export default function Home() {
   const { themeMode, resolvedTheme, handleThemeChange, toggleTheme } = useTheme();
   const [email, setEmail] = useState("admin@svcinfosys.in");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [message, setMessage] = useState("");
   const [accountActivated, setAccountActivated] = useState(false);
   const [token, setToken] = useState<TokenPair | null>(null);
@@ -212,10 +214,11 @@ export default function Home() {
       if (invite) setInvitationToken(invite);
     }
     try {
-      const stored = window.localStorage.getItem("svc_auth_token");
+      const stored = window.sessionStorage.getItem("svc_auth_token") || window.localStorage.getItem("svc_auth_token");
       if (stored) {
         setToken(JSON.parse(stored) as TokenPair);
       }
+      window.localStorage.removeItem("svc_auth_token");
     } catch { /* ignore */ }
   }, []);
 
@@ -235,7 +238,10 @@ export default function Home() {
       return;
     }
     const pair = (await response.json()) as TokenPair;
-    try { window.localStorage.setItem("svc_auth_token", JSON.stringify(pair)); } catch { /* ignore */ }
+    try {
+      window.sessionStorage.setItem("svc_auth_token", JSON.stringify(pair));
+      window.localStorage.removeItem("svc_auth_token");
+    } catch { /* ignore */ }
     setToken(pair);
   }
 
@@ -248,10 +254,14 @@ export default function Home() {
         body: JSON.stringify({ refresh_token: token.refresh_token }),
       }).catch(() => undefined);
     }
-    try { window.localStorage.removeItem("svc_auth_token"); } catch { /* ignore */ }
+    try {
+      window.sessionStorage.removeItem("svc_auth_token");
+      window.localStorage.removeItem("svc_auth_token");
+    } catch { /* ignore */ }
     Object.keys(window.localStorage).filter((key) => key.startsWith("svc-ticket-draft:")).forEach((key) => window.localStorage.removeItem(key));
     window.history.replaceState(null, "", window.location.pathname);
     setPassword("");
+    setShowPassword(false);
     setToken(null);
     if (typeof expiryNotice === "string") {
       setMessage(expiryNotice);
@@ -306,7 +316,39 @@ export default function Home() {
             <h2>Sign in to ServiceFlow</h2>
             <p className="form-help">Use your work account to continue.</p>
             <label>Work email<input type="email" value={email} onChange={(event) => setEmail(event.target.value)} required autoComplete="email" /></label>
-            <label>Password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} required autoComplete="current-password" /></label>
+            <label>
+              Password
+              <div className="password-input-wrap">
+                <input
+                  type={showPassword ? "text" : "password"}
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  required
+                  autoComplete="current-password"
+                />
+                <button
+                  type="button"
+                  className="password-toggle-btn"
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  aria-pressed={showPassword}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => setShowPassword((current) => !current)}
+                >
+                  {showPassword ? (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                      <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                      <path d="m1 1 22 22" />
+                    </svg>
+                  ) : (
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                  )}
+                </button>
+              </div>
+            </label>
             <div className="form-options">
               <label className="checkbox"><input type="checkbox" /> Remember me</label>
               <button type="button" className="text-button" style={{ color: "var(--muted)" }}>Forgot password?</button>
@@ -969,6 +1011,10 @@ function TicketWorkspace({
       setCreateError("Remove the attachments that failed validation (for example files over 10 MB) before submitting.");
       return;
     }
+    if (requesterAccess && !customFields.priority) {
+      setCreateError("Please select a priority before submitting.");
+      return;
+    }
     const title = requesterAccess ? String(customFields.summary ?? "") : newTitle;
     const description = requesterAccess ? String(customFields.details ?? "") : newDescription;
     const ticketFields = { ...customFields };
@@ -1390,7 +1436,7 @@ function TicketWorkspace({
                 Ticket type
                 <select value={ticketType} onChange={(event) => setTicketType(event.target.value)} required>
                   <option value="">Select a request type</option>
-                  {ticketTypes.map((type) => <option key={type.id} value={type.id}>{type.itil_class === "INCIDENT" ? "Report an issue · Incident" : type.itil_class === "REQUEST" ? "Request a service · Service Request" : type.name}</option>)}
+                  {ticketTypes.map((type) => <option key={type.id} value={type.id}>{formatTicketTypeLabel(type)}</option>)}
                 </select>
               </label>
               <label>
@@ -1709,7 +1755,7 @@ function SettingsPanel({
       <div className="page-heading"><div><p className="kicker">ADMINISTRATION</p><h1>Service configuration</h1><p className="subheading">Design the forms and routing rules used by SVC ServiceFlow.</p></div></div>
       <div className="admin-tabs">{["Ticket types", "Field catalogue", "Priority matrix", "Categories"].map((item) => <button key={item} className={section === item ? "active" : ""} onClick={() => setSection(item)}>{item}</button>)}</div>
       {notice && <p className="settings-saved" role="status">{notice}</p>}
-      {section === "Ticket types" && <div className="admin-layout"><section className="table-card admin-list"><div className="panel-card-heading"><h2>Ticket types</h2><button className="secondary-button" onClick={() => { const fresh = { id: 0, name: "New ticket type", itil_class: "REQUEST", default_priority: 3, fields: [] }; setSelectedType(fresh); setDraft(fresh); }}>New type</button></div>{types.map((type) => <button className={`admin-list-row ${selectedType?.id === type.id ? "selected" : ""}`} key={type.id} onClick={() => editType(type)}><span><strong>{type.name}</strong><small>{type.itil_class} · {type.fields.length} fields</small></span><b>›</b></button>)}</section>{draft && <section className="table-card admin-editor"><div className="panel-card-heading"><div><h2>Ticket type editor</h2><span>Drag order with the arrows, then preview the portal form.</span></div><button className="primary-button" onClick={() => void saveType()}>Save type</button></div><div className="form-grid"><label>Name<input value={draft.name} onChange={(event) => updateDraft({ name: event.target.value })} required /></label><label>ITIL class<select value={draft.itil_class} onChange={(event) => updateDraft({ itil_class: event.target.value })}><option value="INCIDENT">Incident</option><option value="REQUEST">Service Request</option><option value="PROBLEM">Problem</option><option value="CHANGE">Change</option></select></label><label>Default priority<input type="number" min="1" max="5" value={draft.default_priority} onChange={(event) => updateDraft({ default_priority: Number(event.target.value) })} /></label></div><h3 className="admin-subtitle">Field layout</h3>      <div className="field-layout">{draft.fields.map((field, index) => { const definition = fields.find((item) => item.id === field.field_definition_id); const replace = (changes: Partial<typeof field>) => updateDraft({ fields: draft.fields.map((item, itemIndex) => itemIndex === index ? { ...item, ...changes } : item) }); return <div className="field-layout-row" key={`${field.field_definition_id}-${index}`} draggable onDragStart={() => setDraggedIndex(index)} onDragOver={(event) => event.preventDefault()} onDrop={() => dropField(index)}><span className="drag-handle">⋮⋮</span><strong>{definition?.label ?? `Field ${field.field_definition_id}`}</strong><select value={field.page} onChange={(event) => replace({ page: event.target.value })}><option value="details">Details</option><option value="classification">Classification</option><option value="schedule">Schedule</option></select><label className="inline-check"><input type="checkbox" checked={field.required} onChange={(event) => replace({ required: event.target.checked })} /> Required</label><label className="inline-check"><input type="checkbox" checked={field.show_on_portal} onChange={(event) => replace({ show_on_portal: event.target.checked })} /> Visible</label><label className="inline-check"><input type="checkbox" checked={field.editable_by_roles.includes("Requester")} onChange={(event) => replace({ editable_by_roles: event.target.checked ? [...new Set([...field.editable_by_roles, "Requester"])] : field.editable_by_roles.filter((role) => role !== "Requester") })} /> Requester editable</label><input className="field-default-input" placeholder="Default value" value={field.default_value == null ? "" : String(field.default_value)} onChange={(event) => replace({ default_value: event.target.value || null })} /><input className="field-condition-input" placeholder="Condition JSON" value={Object.keys(field.show_condition ?? {}).length ? JSON.stringify(field.show_condition) : ""} onChange={(event) => { try { replace({ show_condition: event.target.value ? JSON.parse(event.target.value) : {} }); } catch { /* wait for valid JSON */ } }} /><button type="button" className="icon-button" onClick={() => moveField(index, -1)}>↑</button><button type="button" className="icon-button" onClick={() => moveField(index, 1)}>↓</button></div>; })}</div><div className="field-picker-row">{fields.filter((field) => !draft.fields.some((item) => item.field_definition_id === field.id)).map((field) => <button key={field.id} className="secondary-button" onClick={() => updateDraft({ fields: [...draft.fields, { field_definition_id: field.id, order: draft.fields.length, page: "details", required: false, visible_to_roles: ["Administrator", "Technician", "Requester"], editable_by_roles: ["Administrator", "Technician"], default_value: null, show_on_portal: false, show_condition: {} }] })}>+ {field.label}</button>)}</div><h3 className="admin-subtitle">Live portal preview</h3><div className="form-preview">{draft.fields.map((field) => { const definition = fields.find((item) => item.id === field.field_definition_id); return <label key={field.field_definition_id}>{definition?.label ?? "Field"}{field.required && <span> *</span>}<input placeholder={String(field.default_value ?? `Enter ${definition?.label?.toLowerCase() ?? "value"}`)} disabled /></label>; })}</div></section>}</div>}
+      {section === "Ticket types" && <div className="admin-layout"><section className="table-card admin-list"><div className="panel-card-heading"><h2>Ticket types</h2><button className="secondary-button" onClick={() => { const fresh = { id: 0, name: "New ticket type", itil_class: "REQUEST", default_priority: 3, fields: [] }; setSelectedType(fresh); setDraft(fresh); }}>New type</button></div>{types.map((type) => <button className={`admin-list-row ${selectedType?.id === type.id ? "selected" : ""}`} key={type.id} onClick={() => editType(type)}><span><strong>{type.name}</strong><small>{type.itil_class} · {type.fields.length} fields</small></span><b>›</b></button>)}</section>{draft && <section className="table-card admin-editor"><div className="panel-card-heading"><div><h2>Ticket type editor</h2><span>Drag order with the arrows, then preview the portal form.</span></div><button className="primary-button" onClick={() => void saveType()}>Save type</button></div><div className="form-grid"><label>Name<input value={draft.name} onChange={(event) => updateDraft({ name: event.target.value })} required /></label><label>ITIL class<select value={draft.itil_class} onChange={(event) => updateDraft({ itil_class: event.target.value })}><option value="INCIDENT">Incident</option><option value="REQUEST">Service Request</option><option value="PROBLEM">Problem</option><option value="DEMAND">Demand Request</option><option value="CHANGE">Change</option></select></label><label>Default priority<input type="number" min="1" max="5" value={draft.default_priority} onChange={(event) => updateDraft({ default_priority: Number(event.target.value) })} /></label></div><h3 className="admin-subtitle">Field layout</h3>      <div className="field-layout">{draft.fields.map((field, index) => { const definition = fields.find((item) => item.id === field.field_definition_id); const replace = (changes: Partial<typeof field>) => updateDraft({ fields: draft.fields.map((item, itemIndex) => itemIndex === index ? { ...item, ...changes } : item) }); return <div className="field-layout-row" key={`${field.field_definition_id}-${index}`} draggable onDragStart={() => setDraggedIndex(index)} onDragOver={(event) => event.preventDefault()} onDrop={() => dropField(index)}><span className="drag-handle">⋮⋮</span><strong>{definition?.label ?? `Field ${field.field_definition_id}`}</strong><select value={field.page} onChange={(event) => replace({ page: event.target.value })}><option value="details">Details</option><option value="classification">Classification</option><option value="schedule">Schedule</option></select><label className="inline-check"><input type="checkbox" checked={field.required} onChange={(event) => replace({ required: event.target.checked })} /> Required</label><label className="inline-check"><input type="checkbox" checked={field.show_on_portal} onChange={(event) => replace({ show_on_portal: event.target.checked })} /> Visible</label><label className="inline-check"><input type="checkbox" checked={field.editable_by_roles.includes("Requester")} onChange={(event) => replace({ editable_by_roles: event.target.checked ? [...new Set([...field.editable_by_roles, "Requester"])] : field.editable_by_roles.filter((role) => role !== "Requester") })} /> Requester editable</label><input className="field-default-input" placeholder="Default value" value={field.default_value == null ? "" : String(field.default_value)} onChange={(event) => replace({ default_value: event.target.value || null })} /><input className="field-condition-input" placeholder="Condition JSON" value={Object.keys(field.show_condition ?? {}).length ? JSON.stringify(field.show_condition) : ""} onChange={(event) => { try { replace({ show_condition: event.target.value ? JSON.parse(event.target.value) : {} }); } catch { /* wait for valid JSON */ } }} /><button type="button" className="icon-button" onClick={() => moveField(index, -1)}>↑</button><button type="button" className="icon-button" onClick={() => moveField(index, 1)}>↓</button></div>; })}</div><div className="field-picker-row">{fields.filter((field) => !draft.fields.some((item) => item.field_definition_id === field.id)).map((field) => <button key={field.id} className="secondary-button" onClick={() => updateDraft({ fields: [...draft.fields, { field_definition_id: field.id, order: draft.fields.length, page: "details", required: false, visible_to_roles: ["Administrator", "Technician", "Requester"], editable_by_roles: ["Administrator", "Technician"], default_value: null, show_on_portal: false, show_condition: {} }] })}>+ {field.label}</button>)}</div><h3 className="admin-subtitle">Live portal preview</h3><div className="form-preview">{draft.fields.map((field) => { const definition = fields.find((item) => item.id === field.field_definition_id); return <label key={field.field_definition_id}>{definition?.label ?? "Field"}{field.required && <span> *</span>}<input placeholder={String(field.default_value ?? `Enter ${definition?.label?.toLowerCase() ?? "value"}`)} disabled /></label>; })}</div></section>}</div>}
       {section === "Field catalogue" && <div className="admin-two-column"><section className="table-card"><div className="panel-card-heading"><h2>Field catalogue</h2><span>{fields.length} definitions</span></div>{fields.map((field) => <div className="catalogue-row" key={field.id}><strong>{field.label}</strong><span>{field.key}</span><small>{field.type}{field.is_system ? " · System" : ""}</small></div>)}</section><form className="table-card admin-form-card" onSubmit={createField}><h2>Add custom field</h2><p>Create a field once and reuse it across ticket types.</p><label>Key<input value={newField.key} onChange={(event) => setNewField({ ...newField, key: event.target.value })} placeholder="business_unit" required /></label><label>Label<input value={newField.label} onChange={(event) => setNewField({ ...newField, label: event.target.value })} placeholder="Business unit" required /></label><label>Type<select value={newField.type} onChange={(event) => setNewField({ ...newField, type: event.target.value })}>{["text", "textarea", "number", "date", "datetime", "select", "multiselect", "checkbox", "url"].map((type) => <option key={type}>{type}</option>)}</select></label><button className="primary-button" type="submit">Add field</button></form></div>}
       {section === "Priority matrix" && <section className="table-card matrix-card"><div className="panel-card-heading"><div><h2>Priority matrix</h2><span>Rows are urgency, columns are impact.</span></div><button className="primary-button" onClick={() => void saveMatrix()}>Save matrix</button></div><div className="matrix-grid"><div /><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span>{matrix.map((row, rowIndex) => <><strong key={`label-${rowIndex}`}>{rowIndex + 1}</strong>{row.map((value, columnIndex) => <input key={`${rowIndex}-${columnIndex}`} type="number" min="1" max="5" value={value} onChange={(event) => setMatrix(matrix.map((currentRow, currentRowIndex) => currentRowIndex === rowIndex ? currentRow.map((current, currentColumn) => currentColumn === columnIndex ? Number(event.target.value) : current) : currentRow))} />)}</>)}</div></section>}
       {section === "Categories" && <div className="admin-two-column"><section className="table-card"><div className="panel-card-heading"><h2>Category tree</h2><span>{adminCategories.length} categories · up to four levels</span></div>{adminCategories.length ? adminCategories.map((category) => { let level = 0; let parent = category.parent_id; while (parent && level < 4) { level += 1; parent = adminCategories.find((item) => item.id === parent)?.parent_id; } return <div className="catalogue-row category-tree-row" key={category.id} style={{ paddingLeft: `${level * 20}px` }}><strong>{level ? "↳ " : ""}{category.name}</strong><span>{level === 0 ? "Root" : `Level ${level + 1}`}</span><small>Entity scoped</small></div>; }) : <div className="empty-table"><strong>No categories configured</strong><span>Add the first category to start the service catalogue tree.</span></div>}</section><form className="table-card admin-form-card" onSubmit={createCategory}><h2>Add category</h2><p>Categories are restricted to the signed-in entity and may be nested four levels deep.</p><label>Name<input value={newCategory.name} onChange={(event) => setNewCategory({ ...newCategory, name: event.target.value })} required minLength={2} /></label><label>Parent<select value={newCategory.parent_id} onChange={(event) => setNewCategory({ ...newCategory, parent_id: event.target.value })}><option value="">Root category</option>{adminCategories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label><button className="primary-button" type="submit">Add category</button></form></div>}

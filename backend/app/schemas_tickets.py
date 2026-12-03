@@ -39,7 +39,7 @@ class TicketCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str = Field(min_length=5, max_length=240)
     description: str = Field(max_length=30000)
-    type: str = Field(default="INCIDENT", pattern="^(INCIDENT|REQUEST|PROBLEM|CHANGE|PROJECT|FILE_SHARE|ADMIN_ACCESS|VPN_ACCESS)$")
+    type: str = Field(default="INCIDENT", pattern="^(INCIDENT|REQUEST|PROBLEM|CHANGE|DEMAND|PROJECT|FILE_SHARE|ADMIN_ACCESS|VPN_ACCESS)$")
     urgency: StrictInt | None = Field(default=None, ge=1, le=5)
     impact: StrictInt | None = Field(default=None, ge=1, le=5)
     priority: StrictInt | Literal["low", "medium", "high", "critical"] | None = None

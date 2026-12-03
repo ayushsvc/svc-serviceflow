@@ -183,7 +183,7 @@ async def test_requester_form_schema_contains_only_four_editable_fields(real_pos
     staff_only_types = (
         await real_postgres_http["db"].scalars(
             select(TicketTypeDefinition).where(
-                TicketTypeDefinition.itil_class.in_(("PROBLEM", "CHANGE")),
+                TicketTypeDefinition.itil_class == "CHANGE",
                 TicketTypeDefinition.entity_id.is_(None),
                 TicketTypeDefinition.is_active.is_(True),
             )

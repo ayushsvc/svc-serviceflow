@@ -23,6 +23,8 @@ class _SafeHTML(HTMLParser):
         if tag in self.suppressed_tags:
             self.suppressed.append(tag)
             return
+        if tag == "div":
+            tag = "p"
         if tag not in self.allowed_tags:
             return
         if tag == "br":
@@ -42,6 +44,8 @@ class _SafeHTML(HTMLParser):
                 index = len(self.suppressed) - 1 - self.suppressed[::-1].index(tag)
                 del self.suppressed[index:]
             return
+        if tag == "div":
+            tag = "p"
         if tag in self.allowed_tags and tag != "br":
             self.output.append(f"</{tag}>")
 

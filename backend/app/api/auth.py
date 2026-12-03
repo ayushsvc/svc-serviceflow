@@ -352,6 +352,10 @@ async def logout(payload: RefreshRequest) -> None:
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     try:
         await redis.setex(f"revoked:{claims['jti']}", settings.refresh_token_days * 86400, "1")
+        if claims.get("family"):
+            await redis.setex(f"revoked-family:{claims['family']}", settings.refresh_token_days * 86400, "1")
+        if claims.get("sub"):
+            await redis.setex(f"auth:user-epoch:{claims['sub']}", settings.refresh_token_days * 86400, str(uuid4()))
     finally:
         await redis.aclose()
 
@@ -518,13 +522,6 @@ async def accept_invitation(
     db: DbSession,
     request: Request,
 ) -> InvitationAccepted:
-    settings = get_settings()
-    await _enforce_rate_limit(
-        f"auth:invite:accept:ip:{_client_ip(request)}",
-        settings.invite_accept_rate_limit,
-        settings.invite_accept_rate_window_seconds,
-        "Invitation service temporarily unavailable",
-    )
     try:
         claims = decode_token(payload.token)
     except JWTError as exc:
@@ -537,6 +534,7 @@ async def accept_invitation(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_INVALID_INVITATION_DETAIL) from exc
 
     token_id = str(claims["jti"])
+    settings = get_settings()
     await _enforce_rate_limit(
         f"auth:invite:accept:jti:{token_id}",
         settings.invite_accept_rate_limit,

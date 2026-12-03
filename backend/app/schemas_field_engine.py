@@ -10,11 +10,13 @@ class FieldDefinitionCreate(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
     validation: dict[str, Any] = Field(default_factory=dict)
     is_system: bool = False
+    entity_id: int | None = None
 
 
 class FieldDefinitionRead(FieldDefinitionCreate):
     model_config = ConfigDict(from_attributes=True)
     id: int
+    entity_id: int | None = None
 
 
 class TicketTypeFieldInput(BaseModel):
@@ -31,7 +33,7 @@ class TicketTypeFieldInput(BaseModel):
 
 class TicketTypeCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
-    itil_class: str = Field(pattern="^(INCIDENT|REQUEST|PROBLEM|CHANGE)$")
+    itil_class: str = Field(pattern="^(INCIDENT|REQUEST|PROBLEM|CHANGE|DEMAND)$")
     group_id: int | None = Field(default=None, gt=0)
     default_team_id: int | None = Field(default=None, gt=0)
     default_priority: int = Field(default=3, ge=1, le=5)

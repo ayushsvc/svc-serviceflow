@@ -49,6 +49,13 @@ async def create_notification_template(payload: NotificationTemplateCreate, user
     require_admin(user)
     values = payload.model_dump()
     values["body_jinja"] = sanitize_rich_text(values["body_jinja"])
+    from jinja2.sandbox import SandboxedEnvironment
+    sandbox = SandboxedEnvironment()
+    try:
+        sandbox.from_string(values["subject"])
+        sandbox.from_string(values["body_jinja"])
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid template syntax: {exc}")
     template = NotificationTemplate(entity_id=user.entity_id, **values)
     db.add(template)
     await db.commit()

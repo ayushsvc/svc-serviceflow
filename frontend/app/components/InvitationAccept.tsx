@@ -11,6 +11,8 @@ export default function InvitationAccept({
 }) {
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -64,8 +66,24 @@ export default function InvitationAccept({
           <p className="kicker">SET UP YOUR ACCOUNT</p>
           <h2>Choose a password</h2>
           <p className="form-help">Use at least 10 characters. This invitation can only be used once.</p>
-          <label>Password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} minLength={10} maxLength={72} autoComplete="new-password" required /></label>
-          <label>Confirm password<input type="password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} minLength={10} maxLength={72} autoComplete="new-password" required /></label>
+          <label>
+            Password
+            <div className="password-input-wrap">
+              <input type={showPassword ? "text" : "password"} value={password} onChange={(event) => setPassword(event.target.value)} minLength={10} maxLength={72} autoComplete="new-password" required />
+              <button type="button" className="password-toggle-btn" aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword} onMouseDown={(event) => event.preventDefault()} onClick={() => setShowPassword((current) => !current)}>
+                {showPassword ? "Hide" : "Show"}
+              </button>
+            </div>
+          </label>
+          <label>
+            Confirm password
+            <div className="password-input-wrap">
+              <input type={showConfirmPassword ? "text" : "password"} value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} minLength={10} maxLength={72} autoComplete="new-password" required />
+              <button type="button" className="password-toggle-btn" aria-label={showConfirmPassword ? "Hide confirm password" : "Show confirm password"} aria-pressed={showConfirmPassword} onMouseDown={(event) => event.preventDefault()} onClick={() => setShowConfirmPassword((current) => !current)}>
+                {showConfirmPassword ? "Hide" : "Show"}
+              </button>
+            </div>
+          </label>
           {error && <p className="error" role="alert">{error}</p>}
           <button className="primary-button login-button" type="submit" disabled={submitting}>{submitting ? "Activating…" : "Activate account"}</button>
         </form>

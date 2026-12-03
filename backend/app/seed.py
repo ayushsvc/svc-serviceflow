@@ -53,6 +53,7 @@ NOTIFICATION_TEMPLATES = [
 ]
 ALL_ROLES = ["Administrator", "Technician", "Requester"]
 HELPDESK_ROLES = ["Administrator", "Technician"]
+PORTAL_ITIL_CLASSES = {"INCIDENT", "REQUEST", "PROBLEM", "DEMAND"}
 PORTAL_EDITABLE_FIELDS = {"summary", "details", "attachments", "priority"}
 SERVER_DERIVED_FIELDS = {"user", "organisation"}
 ADMIN_TECHNICIAN_FIELDS = {
@@ -230,6 +231,7 @@ BASE_TYPE_FIELDS = {
     "Incident": ["summary", "details", "user", "organisation", "category", "urgency", "impact", "priority", "team", "agent", "source", "asset", "sla", "due_date", "start_date", "followup_date", "time_estimate", "tags", "cc", "parent_ticket", "related_tickets", "flag", "attachments"],
     "Service Request": ["summary", "details", "user", "organisation", "category", "urgency", "impact", "priority", "team", "agent", "source", "asset", "sla", "due_date", "start_date", "followup_date", "time_estimate", "tags", "cc", "parent_ticket", "related_tickets", "flag", "attachments"],
     "Problem": ["summary", "details", "user", "organisation", "category", "urgency", "impact", "priority", "team", "agent", "source", "asset", "sla", "due_date", "start_date", "followup_date", "tags", "related_tickets", "flag", "attachments"],
+    "Demand Request": ["summary", "details", "user", "organisation", "category", "urgency", "impact", "priority", "team", "agent", "source", "asset", "sla", "due_date", "start_date", "followup_date", "time_estimate", "tags", "cc", "parent_ticket", "related_tickets", "flag", "attachments"],
     "Change": ["summary", "details", "user", "organisation", "category", "urgency", "impact", "priority", "team", "agent", "source", "asset", "sla", "due_date", "start_date", "followup_date", "time_estimate", "tags", "cc", "parent_ticket", "related_tickets", "flag", "attachments"],
 }
 
@@ -254,6 +256,7 @@ async def seed_initial_ticket_types_and_fields(db: AsyncSession, entity: Entity)
         ("Incident", "INCIDENT", "#4f46e5"),
         ("Service Request", "REQUEST", "#0f766e"),
         ("Problem", "PROBLEM", "#b45309"),
+        ("Demand Request", "DEMAND", "#0284c7"),
         ("Change", "CHANGE", "#7c3aed"),
     ]:
         ttype = await db.scalar(select(TicketTypeDefinition).where(TicketTypeDefinition.name == name))
@@ -271,7 +274,7 @@ async def seed_initial_ticket_types_and_fields(db: AsyncSession, entity: Entity)
             await db.flush()
 
         keys = BASE_TYPE_FIELDS.get(name, [])
-        portal_fields = PORTAL_EDITABLE_FIELDS if itil_class in {"INCIDENT", "REQUEST"} else set()
+        portal_fields = PORTAL_EDITABLE_FIELDS if itil_class in PORTAL_ITIL_CLASSES else set()
         for pos, key in enumerate(keys, start=1):
             fdef = field_map.get(key)
             if not fdef:
@@ -294,29 +297,67 @@ async def seed_initial_ticket_types_and_fields(db: AsyncSession, entity: Entity)
 
 
 async def seed_ticket_type_field_defaults(db: AsyncSession) -> list[str]:
-    attachments = await db.scalar(select(FieldDefinition).where(FieldDefinition.key == "attachments"))
-    if attachments is None:
-        attachments = FieldDefinition(
-            key="attachments",
-            label="Attachments",
-            type="text",
-            options={"widget": "attachments"},
-            is_system=True,
+    changed: list[str] = []
+    field_map = {
+        f.key: f
+        for f in (await db.scalars(select(FieldDefinition))).all()
+    }
+    for key, label, ftype in BASE_FIELD_DEFINITIONS:
+        if key not in field_map:
+            created_field = FieldDefinition(
+                key=key,
+                label=label,
+                type=ftype,
+                options={"widget": "attachments"} if key == "attachments" else {},
+                is_system=True,
+            )
+            db.add(created_field)
+            await db.flush()
+            field_map[key] = created_field
+
+    attachments = field_map["attachments"]
+
+    demand_type = await db.scalar(select(TicketTypeDefinition).where(TicketTypeDefinition.name == "Demand Request"))
+    if demand_type is None:
+        demand_type = TicketTypeDefinition(
+            name="Demand Request",
+            itil_class="DEMAND",
+            default_priority=3,
+            icon="ticket",
+            color="#0284c7",
+            is_active=True,
+            entity_id=None,
         )
-        db.add(attachments)
+        db.add(demand_type)
         await db.flush()
+        for pos, key in enumerate(BASE_TYPE_FIELDS.get("Demand Request", []), start=1):
+            fdef = field_map.get(key)
+            if not fdef:
+                continue
+            db.add(
+                TicketTypeField(
+                    ticket_type_id=demand_type.id,
+                    field_definition_id=fdef.id,
+                    order=pos,
+                    page="details",
+                    required=key in {"summary", "details", "user"},
+                    visible_to_roles=ALL_ROLES if key in PORTAL_EDITABLE_FIELDS else HELPDESK_ROLES,
+                    editable_by_roles=ALL_ROLES if key in PORTAL_EDITABLE_FIELDS else HELPDESK_ROLES,
+                    show_on_portal=key in PORTAL_EDITABLE_FIELDS,
+                )
+            )
+        changed.append("Demand Request (added)")
 
     ticket_types = list(
         (
             await db.scalars(
                 select(TicketTypeDefinition).where(
                     TicketTypeDefinition.is_active.is_(True),
-                    TicketTypeDefinition.itil_class.in_(("INCIDENT", "REQUEST")),
+                    TicketTypeDefinition.itil_class.in_(tuple(PORTAL_ITIL_CLASSES)),
                 )
             )
         ).all()
     )
-    changed: list[str] = []
     for ticket_type in ticket_types:
         mapping = await db.get(TicketTypeField, (ticket_type.id, attachments.id))
         if mapping is None:
@@ -343,6 +384,7 @@ async def seed_ticket_type_field_defaults(db: AsyncSession) -> list[str]:
         )
     ).all()
     migration_default = (tuple(ALL_ROLES), tuple(HELPDESK_ROLES), True)
+    helpdesk_only_default = (tuple(HELPDESK_ROLES), tuple(HELPDESK_ROLES), False)
     previously_seeded_defaults = {
         "summary": (tuple(ALL_ROLES), tuple(ALL_ROLES), True),
         "details": (tuple(ALL_ROLES), tuple(ALL_ROLES), True),
@@ -357,7 +399,7 @@ async def seed_ticket_type_field_defaults(db: AsyncSession) -> list[str]:
         key = definition.key
         if key not in (PORTAL_EDITABLE_FIELDS | SERVER_DERIVED_FIELDS | ADMIN_TECHNICIAN_FIELDS):
             continue
-        portal_fields = PORTAL_EDITABLE_FIELDS if ticket_type.itil_class in {"INCIDENT", "REQUEST"} else set()
+        portal_fields = PORTAL_EDITABLE_FIELDS if ticket_type.itil_class in PORTAL_ITIL_CLASSES else set()
         visible_to_roles = ALL_ROLES if key in portal_fields else HELPDESK_ROLES
         editable_by_roles = ALL_ROLES if key in portal_fields else HELPDESK_ROLES
         show_on_portal = key in portal_fields
@@ -369,7 +411,7 @@ async def seed_ticket_type_field_defaults(db: AsyncSession) -> list[str]:
         target = (tuple(visible_to_roles), tuple(editable_by_roles), show_on_portal)
         if current == target:
             continue
-        legacy_defaults = {migration_default}
+        legacy_defaults = {migration_default, helpdesk_only_default}
         if key in previously_seeded_defaults:
             legacy_defaults.add(previously_seeded_defaults[key])
         if current not in legacy_defaults:

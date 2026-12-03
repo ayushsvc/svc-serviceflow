@@ -16,6 +16,11 @@ export default {
         const targetUrl = backendOrigin + url.pathname + url.search;
         const headers = new Headers(request.headers);
         headers.set("Host", "svc-serviceflow-backend.onrender.com");
+        const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("x-real-ip");
+        if (clientIp) {
+          headers.set("CF-Connecting-IP", clientIp);
+          headers.set("X-Forwarded-For", clientIp);
+        }
 
         const proxyRequest = new Request(targetUrl, {
           method: request.method,

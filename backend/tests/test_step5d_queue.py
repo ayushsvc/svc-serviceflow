@@ -326,14 +326,14 @@ async def test_requester_cannot_submit_problem_or_change_ticket_types(step5d_htt
             for ticket_type in (
                 await db.scalars(
                     select(TicketTypeDefinition).where(
-                        TicketTypeDefinition.itil_class.in_(["PROBLEM", "CHANGE"]),
+                        TicketTypeDefinition.itil_class == "CHANGE",
                         TicketTypeDefinition.is_active.is_(True),
                     )
                 )
             ).all()
         }
-    assert {"PROBLEM", "CHANGE"} <= types.keys()
-    for ticket_class in ("PROBLEM", "CHANGE"):
+    assert "CHANGE" in types
+    for ticket_class in ("CHANGE",):
         response = await client.post(
             "/api/v1/tickets",
             headers=headers,

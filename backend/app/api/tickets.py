@@ -834,15 +834,17 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     ticket_type_id = payload.ticket_type_id or await db.scalar(select(TicketTypeDefinition.id).where(
-        TicketTypeDefinition.itil_class == ("INCIDENT" if payload.type == "INCIDENT" else "REQUEST"),
+        TicketTypeDefinition.itil_class == (
+            payload.type if payload.type in {"INCIDENT", "REQUEST", "PROBLEM", "CHANGE", "DEMAND"} else "REQUEST"
+        ),
         (TicketTypeDefinition.entity_id == user.entity_id) | (TicketTypeDefinition.entity_id.is_(None)),
         TicketTypeDefinition.is_active.is_(True),
     ))
     if ticket_type_id is None:
         raise HTTPException(status_code=422, detail="A valid ticket type is required")
     if is_requester:
-        if payload.type not in {"INCIDENT", "REQUEST"}:
-            raise HTTPException(status_code=422, detail="Requesters can create incidents or service requests only")
+        if payload.type not in {"INCIDENT", "REQUEST", "PROBLEM", "DEMAND"}:
+            raise HTTPException(status_code=422, detail="Requesters cannot create this ticket type")
         ticket_type = await db.scalar(select(TicketTypeDefinition).where(
             TicketTypeDefinition.id == ticket_type_id,
             (TicketTypeDefinition.entity_id == user.entity_id) | (TicketTypeDefinition.entity_id.is_(None)),
@@ -1116,6 +1118,8 @@ async def actors(ticket_id: int, user: CurrentUser, db: DbSession) -> list[Ticke
 @router.post("/tickets/{ticket_id}/actors", response_model=ActorRead, status_code=status.HTTP_201_CREATED)
 async def add_actor(ticket_id: int, payload: ActorCreate, user: CurrentUser, db: DbSession) -> TicketActor:
     require_helpdesk(user)
+    if payload.role == "ASSIGNEE" and not can_assign_tickets(user):
+        raise HTTPException(status_code=403, detail="Ticket assignment permission required")
     ticket = await get_scoped_ticket(ticket_id, user, db)
     if ticket is None:
         raise HTTPException(status_code=404, detail="Ticket not found")
@@ -1266,10 +1270,11 @@ async def approve_solution(ticket_id: int, solution_id: int, user: CurrentUser, 
     if user.profile.interface == "self_service" and ticket.requester_id != user.id:
         raise HTTPException(status_code=403, detail="Only the requester can approve a solution")
     solution.status = "APPROVED"
-    ticket.status = "CLOSED"
-    from datetime import UTC, datetime
-    ticket.solved_at = ticket.solved_at or datetime.now(UTC)
-    ticket.closed_at = datetime.now(UTC)
+    updates = transition_status(ticket.status, "CLOSED", has_assignee=ticket.assignee_id is not None)
+    ticket.status = updates["status"]
+    ticket.closed_at = updates["closed_at"]
+    if not ticket.solved_at:
+        ticket.solved_at = updates["closed_at"]
     await db.commit()
     await db.refresh(solution)
     await record_audit(db, entity="ticket_solution", entity_id=solution.id, action="approved", actor_id=user.id, diff={"ticket_id": ticket.id, "status": solution.status})
@@ -1335,7 +1340,7 @@ async def cascade_resolve_children(
     now = datetime.now(UTC)
 
     for cid in child_ids:
-        child = await db.scalar(select(Ticket).where(Ticket.id == cid, Ticket.entity_id == user.entity_id, Ticket.deleted_at.is_(None)))
+        child = await get_scoped_ticket(cid, user, db)
         if child and child.status not in ("SOLVED", "CLOSED"):
             child.status = "SOLVED"
             child.solved_at = child.solved_at or now
@@ -1355,12 +1360,15 @@ async def search_kedb(
     q: str | None = Query(default=None, max_length=100),
     solution_type: str | None = Query(default=None, max_length=40),
 ) -> list[dict[str, Any]]:
+    require_helpdesk(user)
     query = (
         select(TicketSolution, Ticket.title)
         .join(Ticket, Ticket.id == TicketSolution.ticket_id)
         .where(
             Ticket.entity_id == user.entity_id,
             Ticket.deleted_at.is_(None),
+            ticket_visibility_scope(user),
+            TicketSolution.status == "APPROVED",
         )
         .order_by(TicketSolution.created_at.desc())
     )

@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from email.message import EmailMessage
 
 from croniter import croniter
-from jinja2 import Template
+from jinja2.sandbox import SandboxedEnvironment
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
@@ -184,8 +184,9 @@ async def _send_ticket_notification(ticket_id: int, event: str) -> None:
         message = EmailMessage()
         message["From"] = get_settings().mail_from
         message["To"] = recipient.email
-        message["Subject"] = Template(template.subject).render(**context)
-        message.set_content(Template(template.body_jinja).render(**context))
+        env = SandboxedEnvironment()
+        message["Subject"] = env.from_string(template.subject).render(**context)
+        message.set_content(env.from_string(template.body_jinja).render(**context))
         send_email(message)
 
 
@@ -219,8 +220,9 @@ async def _send_user_ticket_notification(ticket_id: int, user_id: int, event: st
         message = EmailMessage()
         message["From"] = get_settings().mail_from
         message["To"] = recipient.email
-        message["Subject"] = Template(template.subject).render(**context)
-        message.set_content(Template(template.body_jinja).render(**context))
+        env = SandboxedEnvironment()
+        message["Subject"] = env.from_string(template.subject).render(**context)
+        message.set_content(env.from_string(template.body_jinja).render(**context))
         send_email(message)
 
 

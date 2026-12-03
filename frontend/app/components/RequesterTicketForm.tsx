@@ -1,8 +1,10 @@
 "use client";
 
-import { Dispatch, SetStateAction, useEffect, useMemo, useRef } from "react";
+import { Dispatch, SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AttachmentDropzone from "./AttachmentDropzone";
 import { AttachmentItem } from "../lib/attachments";
+import { sanitizedEditorHTML } from "../lib/richtext";
+import { formatTicketTypeLabel } from "../lib/ticketTypes";
 
 type RequesterField = {
   key: string;
@@ -39,39 +41,6 @@ type RequesterTicketFormProps = {
   createdTicketId: number | null;
 };
 
-function sanitizedEditorHTML(value: string): string {
-  const parsed = new DOMParser().parseFromString(value, "text/html");
-  const allowedTags = new Set(["P", "BR", "STRONG", "B", "EM", "I", "U", "UL", "OL", "LI", "A"]);
-  const suppressedTags = new Set(["SCRIPT", "STYLE", "SVG", "IFRAME", "OBJECT", "TEMPLATE"]);
-
-  function copyNode(node: Node, parent: Node): void {
-    if (node.nodeType === Node.TEXT_NODE) {
-      parent.appendChild(document.createTextNode(node.textContent ?? ""));
-      return;
-    }
-    if (!(node instanceof Element)) return;
-    if (suppressedTags.has(node.tagName)) return;
-    if (!allowedTags.has(node.tagName)) {
-      node.childNodes.forEach((child) => copyNode(child, parent));
-      return;
-    }
-    const safeElement = document.createElement(node.tagName.toLowerCase());
-    if (node.tagName === "A") {
-      const href = node.getAttribute("href")?.trim() ?? "";
-      if (/^(https?:|mailto:)/i.test(href)) {
-        safeElement.setAttribute("href", href);
-        safeElement.setAttribute("rel", "nofollow noopener");
-      }
-    }
-    parent.appendChild(safeElement);
-    node.childNodes.forEach((child) => copyNode(child, safeElement));
-  }
-
-  const output = document.createElement("div");
-  parsed.body.childNodes.forEach((node) => copyNode(node, output));
-  return output.innerHTML;
-}
-
 function RichTextEditor({
   value,
   required,
@@ -84,36 +53,124 @@ function RichTextEditor({
   label: string;
 }) {
   const editorRef = useRef<HTMLDivElement>(null);
+  const lastEmittedHtml = useRef<string | null>(null);
+  const [formats, setFormats] = useState({ bold: false, italic: false, list: false });
+
+  const configureEditorCommands = useCallback(() => {
+    try {
+      document.execCommand("defaultParagraphSeparator", false, "p");
+      document.execCommand("styleWithCSS", false, "false");
+    } catch {
+      // Ignore browsers that reject command configuration
+    }
+  }, []);
+
+  const syncFormats = useCallback(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const selection = document.getSelection();
+    if (!selection || !selection.anchorNode || !editor.contains(selection.anchorNode)) return;
+    try {
+      setFormats({
+        bold: document.queryCommandState("bold"),
+        italic: document.queryCommandState("italic"),
+        list: document.queryCommandState("insertUnorderedList"),
+      });
+    } catch {
+      // Ignore queryCommandState failures
+    }
+  }, []);
+
+  useEffect(() => {
+    configureEditorCommands();
+    document.addEventListener("selectionchange", syncFormats);
+    return () => document.removeEventListener("selectionchange", syncFormats);
+  }, [configureEditorCommands, syncFormats]);
 
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
+    if (lastEmittedHtml.current === value) return;
     const safeHTML = sanitizedEditorHTML(value);
-    if (editor.innerHTML !== safeHTML) editor.innerHTML = safeHTML;
+    if (editor.innerHTML !== safeHTML) {
+      editor.innerHTML = safeHTML;
+    }
+    lastEmittedHtml.current = value;
   }, [value]);
 
-  function format(command: string) {
-    editorRef.current?.focus();
-    document.execCommand(command);
-    if (editorRef.current) onChange(editorRef.current.innerHTML);
+  function emitChange() {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const cleaned = sanitizedEditorHTML(editor.innerHTML);
+    lastEmittedHtml.current = cleaned;
+    onChange(cleaned);
+  }
+
+  function format(command: "bold" | "italic" | "insertUnorderedList") {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.focus();
+    configureEditorCommands();
+    document.execCommand(command, false);
+    emitChange();
+    syncFormats();
   }
 
   return (
     <div className="requester-richtext">
-      <div className="requester-richtext-toolbar" aria-label={`${label} formatting`}>
-        <button type="button" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => format("bold")}><strong>B</strong></button>
-        <button type="button" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => format("italic")}><em>I</em></button>
-        <button type="button" aria-label="Bulleted list" onMouseDown={(event) => event.preventDefault()} onClick={() => format("insertUnorderedList")}>• List</button>
+      <div className="requester-richtext-toolbar" role="toolbar" aria-label={`${label} formatting`}>
+        <button
+          type="button"
+          className={formats.bold ? "is-active" : undefined}
+          aria-label="Bold"
+          aria-pressed={formats.bold}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => format("bold")}
+        >
+          <strong>B</strong>
+        </button>
+        <button
+          type="button"
+          className={formats.italic ? "is-active" : undefined}
+          aria-label="Italic"
+          aria-pressed={formats.italic}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => format("italic")}
+        >
+          <em>I</em>
+        </button>
+        <button
+          type="button"
+          className={formats.list ? "is-active" : undefined}
+          aria-label="Bulleted list"
+          aria-pressed={formats.list}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => format("insertUnorderedList")}
+        >
+          • List
+        </button>
       </div>
       <div
         ref={editorRef}
         className="requester-richtext-editor"
         contentEditable
+        suppressContentEditableWarning
         role="textbox"
         aria-label={label}
         aria-multiline="true"
         aria-required={required}
-        onInput={(event) => onChange(event.currentTarget.innerHTML)}
+        onFocus={configureEditorCommands}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.ctrlKey && !event.metaKey) {
+            event.stopPropagation();
+          }
+        }}
+        onKeyUp={syncFormats}
+        onMouseUp={syncFormats}
+        onInput={() => {
+          emitChange();
+          syncFormats();
+        }}
       />
     </div>
   );
@@ -130,18 +187,12 @@ export default function RequesterTicketForm({
   setItems,
   headers,
   createdTicketId,
-}:  RequesterTicketFormProps) {
+}: RequesterTicketFormProps) {
   const fields = useMemo(
     () => Object.values(schema?.pages ?? {}).flat().filter((field) => field.editable),
     [schema],
   );
-  const priorityField = fields.find((field) => field.key === "priority");
-  const currentValues: Record<string, unknown> = {
-    ...values,
-    ...(priorityField && values.priority == null && priorityField.default_value != null
-      ? { priority: priorityField.default_value }
-      : {}),
-  };
+  const currentValues: Record<string, unknown> = values;
 
   function setFieldValue(key: string, value: unknown) {
     onValuesChange({ ...values, [key]: value });
@@ -165,15 +216,15 @@ export default function RequesterTicketForm({
 
     if (field.type === "richtext") {
       return (
-        <label key={`${field.key}-${schema?.ticket_type_id}`}>
-          {field.label}
+        <div className="requester-field-block" key={`${field.key}-${schema?.ticket_type_id}`}>
+          <span className="requester-field-label">{field.label}{field.required ? " *" : ""}</span>
           <RichTextEditor
             value={String(value)}
             required={field.required}
             label={field.label}
             onChange={(next) => setFieldValue(field.key, next)}
           />
-        </label>
+        </div>
       );
     }
 
@@ -229,12 +280,12 @@ export default function RequesterTicketForm({
           <option value="">Select a request type</option>
           {ticketTypes.map((type) => (
             <option key={type.id} value={type.id}>
-              {type.itil_class === "INCIDENT" ? "Report an issue · Incident" : "Request a service · Service Request"}
+              {formatTicketTypeLabel(type)}
             </option>
           ))}
         </select>
         <small className="form-help">
-          Choose Incident for an interruption or fault. Choose Service Request for access, hardware, software, or another service.
+          Choose Incident for an outage/fault, Service Request for access or hardware, Problem for recurring issues, or Demand Request for new capabilities.
         </small>
       </label>
       {schema

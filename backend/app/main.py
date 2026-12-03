@@ -65,7 +65,20 @@ async def lifespan(_app: FastAPI):
             pass
 
 
-app = FastAPI(title=get_settings().app_name, version="0.1.0", lifespan=lifespan)
+settings = get_settings()
+is_prod = settings.environment.lower() in ("production", "prod")
+docs_url = None if is_prod and not settings.debug else "/docs"
+redoc_url = None if is_prod and not settings.debug else "/redoc"
+openapi_url = None if is_prod and not settings.debug else "/openapi.json"
+
+app = FastAPI(
+    title=settings.app_name,
+    version="0.1.0",
+    lifespan=lifespan,
+    docs_url=docs_url,
+    redoc_url=redoc_url,
+    openapi_url=openapi_url,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_settings().cors_origin_list,

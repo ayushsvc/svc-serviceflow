@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query, status
-from sqlalchemy import delete, desc, func, select
+from sqlalchemy import delete, desc, func, or_, select
 
 from app.deps import CurrentUser, DbSession, require_admin, require_helpdesk
 from app.models import BusinessRule, Category, CategoryTeam, FieldDefinition, Group, PriorityMatrix, SLA, TicketTypeDefinition, TicketTypeField, User
@@ -73,16 +73,23 @@ async def _entity_sla(db: DbSession, sla_id: int | None, entity_id: int) -> None
 @router.get("/field-definitions", response_model=list[FieldDefinitionRead])
 async def list_field_definitions(user: CurrentUser, db: DbSession) -> list[FieldDefinition]:
     require_helpdesk(user)
-    return list((await db.scalars(select(FieldDefinition).order_by(FieldDefinition.key))).all())
+    return list((await db.scalars(
+        select(FieldDefinition)
+        .where(or_(FieldDefinition.entity_id.is_(None), FieldDefinition.entity_id == user.entity_id))
+        .order_by(FieldDefinition.key)
+    )).all())
 
 
 @router.post("/field-definitions", response_model=FieldDefinitionRead, status_code=status.HTTP_201_CREATED)
 async def create_field_definition(payload: FieldDefinitionCreate, user: CurrentUser, db: DbSession) -> FieldDefinition:
     require_admin(user)
-    field = FieldDefinition(**payload.model_dump())
+    data = payload.model_dump()
+    data["entity_id"] = user.entity_id
+    data["is_system"] = False
+    field = FieldDefinition(**data)
     db.add(field)
     await db.flush()
-    await record_audit(db, entity="field_definition", entity_id=field.id, action="created", actor_id=user.id, diff=payload.model_dump())
+    await record_audit(db, entity="field_definition", entity_id=field.id, action="created", actor_id=user.id, diff=data)
     await db.commit()
     await db.refresh(field)
     return field
@@ -94,7 +101,11 @@ async def update_field_definition(field_id: int, payload: FieldDefinitionCreate,
     field = await db.get(FieldDefinition, field_id)
     if field is None:
         raise HTTPException(status_code=404, detail="Field definition not found")
-    changes = payload.model_dump()
+    if field.is_system:
+        raise HTTPException(status_code=403, detail="System fields cannot be modified")
+    if field.entity_id != user.entity_id:
+        raise HTTPException(status_code=404, detail="Field definition not found")
+    changes = payload.model_dump(exclude={"is_system", "entity_id"})
     for key, value in changes.items():
         setattr(field, key, value)
     await record_audit(db, entity="field_definition", entity_id=field.id, action="updated", actor_id=user.id, diff=changes)
@@ -111,8 +122,11 @@ async def delete_field_definition(field_id: int, user: CurrentUser, db: DbSessio
         raise HTTPException(status_code=404, detail="Field definition not found")
     if field.is_system:
         raise HTTPException(status_code=409, detail="System fields cannot be deleted")
+    if field.entity_id != user.entity_id:
+        raise HTTPException(status_code=404, detail="Field definition not found")
     await db.delete(field)
     await record_audit(db, entity="field_definition", entity_id=field_id, action="deleted", actor_id=user.id, diff={})
+    await db.commit()
     await db.commit()
 
 
@@ -124,7 +138,7 @@ async def list_ticket_types(user: CurrentUser, db: DbSession) -> list[Any]:
         TicketTypeDefinition.is_active.is_(True),
     )
     if requester:
-        query = query.where(TicketTypeDefinition.itil_class.in_(["INCIDENT", "REQUEST"]))
+        query = query.where(TicketTypeDefinition.itil_class.in_(["INCIDENT", "REQUEST", "PROBLEM", "DEMAND"]))
     types = list((await db.scalars(query.order_by(TicketTypeDefinition.name))).all())
     results = []
     for ticket_type in types:
@@ -207,7 +221,7 @@ async def ticket_type_form(ticket_type_id: int, user: CurrentUser, db: DbSession
     ticket_type, fields = await get_type_fields(db, ticket_type_id, user.entity_id)
     role = field_role_for_user(user)
     requester = role == "Requester"
-    if requester and ticket_type.itil_class not in {"INCIDENT", "REQUEST"}:
+    if requester and ticket_type.itil_class not in {"INCIDENT", "REQUEST", "PROBLEM", "DEMAND"}:
         raise HTTPException(status_code=404, detail="Ticket type not found")
     pages: dict[str, list[FormField]] = {}
     for definition, mapping in fields:
@@ -246,8 +260,7 @@ async def ticket_type_form(ticket_type_id: int, user: CurrentUser, db: DbSession
                     },
                 }
                 required = True
-                if default_value is None:
-                    default_value = "medium"
+                default_value = None
             elif definition.key == "attachments":
                 options = {**options, "widget": "attachments"}
         pages.setdefault(mapping.page, []).append(FormField(
