@@ -131,3 +131,76 @@ test("10. Oversized (> 10 MB) files are rejected before entering the attachment 
   const dropzone = fs.readFileSync(path.join(appDir, "components/AttachmentDropzone.tsx"), "utf8");
   assert.match(dropzone, /MAX_FILE_BYTES/, "Dropzone must enforce 10 MB limit");
 });
+
+test("11. Workspace switcher does not duplicate Overview with 'Workspace overview'", () => {
+  const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
+  assert.doesNotMatch(
+    pageSrc,
+    /<span>Workspace overview<\/span>/,
+    "Duplicate Workspace overview menuitem must be removed",
+  );
+});
+
+test("12. Change Calendar is excluded from Requester navigation and route rendering", () => {
+  const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
+  assert.match(
+    pageSrc,
+    /!requesterAccess[\s\S]*label:\s*"Change Calendar"/,
+    "Change Calendar nav entry must be gated behind !requesterAccess",
+  );
+  assert.match(
+    pageSrc,
+    /!requesterAccess && activeNav === "Change Calendar"/,
+    "Change Calendar panel render must be gated behind !requesterAccess",
+  );
+});
+
+test("13. Unsaved attachment confirmation uses exact requested wording", () => {
+  const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
+  assert.ok(
+    pageSrc.includes("Some attachments are not saved. Are you sure you want to leave without saving them?"),
+    "closeCreate must show exact unsaved attachments prompt",
+  );
+});
+
+test("14. ReplyComposer hides staff-only macros and requester labels on the requester side", () => {
+  const composerSrc = fs.readFileSync(path.join(appDir, "components/ReplyComposer.tsx"), "utf8");
+  const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
+  assert.match(composerSrc, /staff\??:\s*boolean/, "ReplyComposer must accept staff prop");
+  assert.match(composerSrc, /\{staff && \(\s*<div className="reply-type"/, "ReplyComposer must only render staff reply-type/canned macros bar when staff is true");
+  assert.match(pageSrc, /<ReplyComposer[^>]*staff=\{!requesterAccess\}/, "page.tsx must pass staff={!requesterAccess} to ReplyComposer");
+});
+
+test("15. Ticket list and calendar descriptions strip HTML tags cleanly", async () => {
+  const richtextModule = await import("../app/lib/richtext.ts");
+  assert.equal(typeof richtextModule.htmlToPlainText, "function", "richtext.ts must export htmlToPlainText");
+  assert.equal(
+    richtextModule.htmlToPlainText("<p><i><b>While creating</b> the purchase &amp; invoice</i></p>"),
+    "While creating the purchase & invoice",
+  );
+  const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
+  const calendarSrc = fs.readFileSync(path.join(appDir, "components/ChangeCalendarPanel.tsx"), "utf8");
+  assert.match(pageSrc, /htmlToPlainText\(ticket\.description\)/, "Ticket list must strip HTML via htmlToPlainText");
+  assert.match(calendarSrc, /htmlToPlainText\(t\.description/, "ChangeCalendarPanel must strip HTML via htmlToPlainText");
+});
+
+test("16. ChangeCalendarPanel defaults to current date and supports team/assignee selection for RFCs", () => {
+  const calendarSrc = fs.readFileSync(path.join(appDir, "components/ChangeCalendarPanel.tsx"), "utf8");
+  const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
+  assert.doesNotMatch(calendarSrc, /new Date\(2026,\s*10,\s*25\)/, "ChangeCalendarPanel must not hardcode November 2026");
+  assert.doesNotMatch(calendarSrc, /useState\("2026-11-26"\)/, "ChangeCalendarPanel must not hardcode 2026-11-26 schedule date");
+  assert.match(calendarSrc, /teams\??:\s*Array/, "ChangeCalendarPanel should accept teams prop for RFC routing");
+  assert.match(pageSrc, /<ChangeCalendarPanel[^>]*teams=\{groups\}/, "page.tsx should pass groups to ChangeCalendarPanel");
+});
+
+test("17. Activity timeline displays actor names and full date-time stamps, and NotificationBell supports activity kinds", () => {
+  const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
+  const bellSrc = fs.readFileSync(path.join(appDir, "components/NotificationBell.tsx"), "utf8");
+  assert.doesNotMatch(
+    pageSrc,
+    /<dt>Opened<\/dt><dd>\{new Date\(selected\.opened_at\)\.toLocaleDateString\(\)\}<\/dd>/,
+    "Opened metadata must include time via toLocaleString(), not date-only toLocaleDateString()",
+  );
+  assert.match(pageSrc, /item\.actor_name/, "Timeline entries should display actor_name");
+  assert.match(bellSrc, /"created"|case "assigned"|case "activity"/, "NotificationBell must handle activity notification kinds");
+});

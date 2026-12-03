@@ -47,6 +47,7 @@ class TicketCreate(BaseModel):
     sla_id: int | None = Field(default=None, gt=0)
     requester_id: int | None = Field(default=None, gt=0)
     assignee_id: int | None = Field(default=None, gt=0)
+    team_id: StrictInt | None = Field(default=None, gt=0)
     ticket_type_id: int | None = Field(default=None, gt=0)
     custom_fields: dict[str, Any] = Field(default_factory=dict)
 

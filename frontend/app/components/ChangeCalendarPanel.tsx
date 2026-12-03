@@ -1,16 +1,19 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { htmlToPlainText } from "../lib/richtext";
 
 export type CalendarTicket = {
   id: number;
   title: string;
   description: string;
+  type?: string;
   status: string;
   priority: number;
   opened_at: string;
   ticket_type_id?: number | null;
   assignee_name?: string | null;
+  team_name?: string | null;
   ttr_due_at?: string | null;
   custom_fields?: Record<string, any>;
 };
@@ -20,7 +23,17 @@ type Props = {
   onSelectTicket: (ticket: CalendarTicket) => void | Promise<void>;
   authFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   onRefreshTickets?: () => Promise<void>;
+  teams?: Array<{ id: number; name: string }>;
+  agents?: Array<{ id: number; name: string; email?: string }>;
+  changeTypeId?: number;
 };
+
+function formatLocalDateInput(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
 
 function getChangeDate(ticket: CalendarTicket): Date {
   const cf = ticket.custom_fields;
@@ -35,18 +48,28 @@ function getChangeDate(ticket: CalendarTicket): Date {
   return new Date(ticket.opened_at);
 }
 
-export default function ChangeCalendarPanel({ tickets, onSelectTicket, authFetch, onRefreshTickets }: Props) {
-  const [currentDate, setCurrentDate] = useState(() => new Date(2026, 10, 25)); // Nov 2026 current month
+export default function ChangeCalendarPanel({
+  tickets,
+  onSelectTicket,
+  authFetch,
+  onRefreshTickets,
+  teams = [],
+  agents = [],
+  changeTypeId = 4,
+}: Props) {
+  const [currentDate, setCurrentDate] = useState(() => new Date());
   const [fetchedChanges, setFetchedChanges] = useState<CalendarTicket[]>([]);
   const [loading, setLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
 
   // Schedule modal state
   const [showScheduleModal, setShowScheduleModal] = useState(false);
-  const [scheduleDate, setScheduleDate] = useState("2026-11-26");
+  const [scheduleDate, setScheduleDate] = useState(() => formatLocalDateInput(new Date()));
   const [scheduleTitle, setScheduleTitle] = useState("");
   const [scheduleDescription, setScheduleDescription] = useState("");
   const [schedulePriority, setSchedulePriority] = useState(3);
+  const [scheduleTeamId, setScheduleTeamId] = useState("");
+  const [scheduleAssigneeId, setScheduleAssigneeId] = useState("");
   const [scheduleStartTime, setScheduleStartTime] = useState("02:00");
   const [scheduleEndTime, setScheduleEndTime] = useState("06:00");
   const [scheduleSubmitting, setScheduleSubmitting] = useState(false);
@@ -65,7 +88,7 @@ export default function ChangeCalendarPanel({ tickets, onSelectTicket, authFetch
     if (!authFetch) return;
     setLoading(true);
     try {
-      const res = await authFetch("/api/v1/tickets?ticket_type_id=4&page_size=100");
+      const res = await authFetch(`/api/v1/tickets?ticket_type_id=${changeTypeId}&page_size=100`);
       if (res.ok) {
         const data = await res.json();
         setFetchedChanges(Array.isArray(data.items) ? data.items : []);
@@ -79,14 +102,19 @@ export default function ChangeCalendarPanel({ tickets, onSelectTicket, authFetch
 
   useEffect(() => {
     void loadChanges();
-  }, [authFetch]);
+  }, [authFetch, changeTypeId]);
 
   // Combine fetched change tickets with passed tickets
   const changeTickets = useMemo(() => {
     const map = new Map<number, CalendarTicket>();
     // First add passed tickets matching change
     tickets.forEach((t) => {
-      if (t.ticket_type_id === 4 || t.title.toLowerCase().includes("change") || t.title.toLowerCase().includes("rfc")) {
+      if (
+        t.type === "CHANGE"
+        || t.ticket_type_id === changeTypeId
+        || t.title.toLowerCase().includes("change")
+        || t.title.toLowerCase().includes("rfc")
+      ) {
         map.set(t.id, t);
       }
     });
@@ -95,7 +123,7 @@ export default function ChangeCalendarPanel({ tickets, onSelectTicket, authFetch
       map.set(t.id, t);
     });
     return Array.from(map.values());
-  }, [tickets, fetchedChanges]);
+  }, [tickets, fetchedChanges, changeTypeId]);
 
   // Filtered change tickets
   const filteredChanges = useMemo(() => {
@@ -162,9 +190,11 @@ export default function ChangeCalendarPanel({ tickets, onSelectTicket, authFetch
           title: scheduleTitle.trim(),
           description: scheduleDescription.trim() || `Scheduled change window from ${scheduleStartTime} to ${scheduleEndTime}.`,
           type: "CHANGE",
-          ticket_type_id: 4,
+          ticket_type_id: changeTypeId,
           urgency: schedulePriority,
           impact: schedulePriority,
+          ...(scheduleTeamId ? { team_id: Number(scheduleTeamId) } : {}),
+          ...(scheduleAssigneeId ? { assignee_id: Number(scheduleAssigneeId) } : {}),
           custom_fields: {
             start_date: startIso,
             due_date: endIso,
@@ -180,6 +210,8 @@ export default function ChangeCalendarPanel({ tickets, onSelectTicket, authFetch
       setShowScheduleModal(false);
       setScheduleTitle("");
       setScheduleDescription("");
+      setScheduleTeamId("");
+      setScheduleAssigneeId("");
       await loadChanges();
       if (onRefreshTickets) void onRefreshTickets();
     } catch (err: unknown) {
@@ -490,7 +522,7 @@ export default function ChangeCalendarPanel({ tickets, onSelectTicket, authFetch
                     <td style={{ padding: "10px 12px", fontWeight: 600, color: "var(--ink)" }}>#{t.id}</td>
                     <td style={{ padding: "10px 12px", color: "var(--ink)", maxWidth: 320 }}>
                       <strong style={{ display: "block" }}>{t.title}</strong>
-                      <span className="muted" style={{ fontSize: "11px" }}>{t.description?.slice(0, 80)}…</span>
+                      <span className="muted" style={{ fontSize: "11px" }}>{(() => { const plain = htmlToPlainText(t.description ?? ""); return plain.length > 80 ? `${plain.slice(0, 80)}…` : plain; })()}</span>
                     </td>
                     <td style={{ padding: "10px 12px" }}>
                       <span className={`status status-${t.status.toLowerCase()}`}>
@@ -668,6 +700,57 @@ export default function ChangeCalendarPanel({ tickets, onSelectTicket, authFetch
                   <option value={4}>P4 - Minor / Routine Change</option>
                 </select>
               </div>
+
+              {(teams.length > 0 || agents.length > 0) && (
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 14 }}>
+                  <div>
+                    <label style={{ display: "block", fontSize: "11px", fontWeight: 600, marginBottom: 6, color: "var(--text-label)" }}>
+                      Assigned Team
+                    </label>
+                    <select
+                      value={scheduleTeamId}
+                      onChange={(e) => setScheduleTeamId(e.target.value)}
+                      style={{
+                        width: "100%",
+                        padding: "10px 12px",
+                        borderRadius: 6,
+                        border: "1px solid var(--input-border)",
+                        backgroundColor: "var(--input-bg)",
+                        color: "var(--input-text)",
+                        fontSize: "12px",
+                      }}
+                    >
+                      <option value="">Default Change / Service Desk team</option>
+                      {teams.map((team) => (
+                        <option key={team.id} value={team.id}>{team.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label style={{ display: "block", fontSize: "11px", fontWeight: 600, marginBottom: 6, color: "var(--text-label)" }}>
+                      Assignee
+                    </label>
+                    <select
+                      value={scheduleAssigneeId}
+                      onChange={(e) => setScheduleAssigneeId(e.target.value)}
+                      style={{
+                        width: "100%",
+                        padding: "10px 12px",
+                        borderRadius: 6,
+                        border: "1px solid var(--input-border)",
+                        backgroundColor: "var(--input-bg)",
+                        color: "var(--input-text)",
+                        fontSize: "12px",
+                      }}
+                    >
+                      <option value="">Unassigned (team queue)</option>
+                      {agents.map((agent) => (
+                        <option key={agent.id} value={agent.id}>{agent.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
 
               <div style={{ marginBottom: 20 }}>
                 <label style={{ display: "block", fontSize: "11px", fontWeight: 600, marginBottom: 6, color: "var(--text-label)" }}>

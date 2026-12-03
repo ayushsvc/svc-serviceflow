@@ -168,6 +168,18 @@ def send_user_ticket_notification(ticket_id: int, user_id: int, event: str) -> d
     return {"status": "sent"}
 
 
+@celery_app.task
+def send_associated_notifications(
+    ticket_id: int,
+    actor_id: int | None,
+    event: str,
+    *,
+    include_private: bool = False,
+) -> dict[str, int]:
+    sent = _run_async(_send_associated_notifications(ticket_id, actor_id, event, include_private=include_private))
+    return {"sent": sent}
+
+
 async def _send_ticket_notification(ticket_id: int, event: str) -> None:
     async with SessionLocal() as db:
         ticket = await db.scalar(select(Ticket).where(Ticket.id == ticket_id))
@@ -188,6 +200,69 @@ async def _send_ticket_notification(ticket_id: int, event: str) -> None:
         message["Subject"] = env.from_string(template.subject).render(**context)
         message.set_content(env.from_string(template.body_jinja).render(**context))
         send_email(message)
+
+
+async def _send_associated_notifications(
+    ticket_id: int,
+    actor_id: int | None,
+    event: str,
+    *,
+    include_private: bool = False,
+) -> int:
+    from app.services.activity import associated_ticket_user_ids
+
+    async with SessionLocal() as db:
+        ticket = await db.scalar(select(Ticket).where(Ticket.id == ticket_id, Ticket.deleted_at.is_(None)))
+        if ticket is None:
+            return 0
+        recipient_ids = await associated_ticket_user_ids(
+            db,
+            ticket,
+            include_private=include_private,
+            exclude_user_id=actor_id,
+        )
+        if not recipient_ids:
+            return 0
+        template = await db.scalar(
+            select(NotificationTemplate).where(
+                NotificationTemplate.entity_id == ticket.entity_id,
+                NotificationTemplate.event == event,
+            )
+        )
+        if template is None:
+            fallback_event = "assigned" if event in {"assigned_to_you", "assignment_removed", "team_assigned"} else "updated"
+            template = await db.scalar(
+                select(NotificationTemplate).where(
+                    NotificationTemplate.entity_id == ticket.entity_id,
+                    NotificationTemplate.event == fallback_event,
+                )
+            )
+        if template is None:
+            return 0
+        recipients = list(
+            (
+                await db.scalars(
+                    select(User)
+                    .options(selectinload(User.profile))
+                    .where(User.id.in_(recipient_ids), User.entity_id == ticket.entity_id, User.is_active.is_(True))
+                )
+            ).all()
+        )
+        env = SandboxedEnvironment()
+        sent = 0
+        for recipient in recipients:
+            is_requester = (recipient.profile.rights or {}).get("ticket:own_only") is True
+            if include_private and is_requester:
+                continue
+            context = {"ticket": _notification_ticket(ticket, requester=is_requester), "user": recipient, "event": event}
+            message = EmailMessage()
+            message["From"] = get_settings().mail_from
+            message["To"] = recipient.email
+            message["Subject"] = env.from_string(template.subject).render(**context)
+            message.set_content(env.from_string(template.body_jinja).render(**context))
+            send_email(message)
+            sent += 1
+        return sent
 
 
 async def _send_user_ticket_notification(ticket_id: int, user_id: int, event: str) -> None:
@@ -224,6 +299,69 @@ async def _send_user_ticket_notification(ticket_id: int, user_id: int, event: st
         message["Subject"] = env.from_string(template.subject).render(**context)
         message.set_content(env.from_string(template.body_jinja).render(**context))
         send_email(message)
+
+
+async def _send_associated_notifications(
+    ticket_id: int,
+    actor_id: int | None,
+    event: str,
+    *,
+    include_private: bool = False,
+) -> int:
+    from app.services.activity import associated_ticket_user_ids
+
+    async with SessionLocal() as db:
+        ticket = await db.scalar(select(Ticket).where(Ticket.id == ticket_id, Ticket.deleted_at.is_(None)))
+        if ticket is None:
+            return 0
+        recipient_ids = await associated_ticket_user_ids(
+            db,
+            ticket,
+            include_private=include_private,
+            exclude_user_id=actor_id,
+        )
+        if not recipient_ids:
+            return 0
+        template = await db.scalar(
+            select(NotificationTemplate).where(
+                NotificationTemplate.entity_id == ticket.entity_id,
+                NotificationTemplate.event == event,
+            )
+        )
+        if template is None:
+            fallback_event = "assigned" if event in {"assigned_to_you", "assignment_removed", "team_assigned"} else "updated"
+            template = await db.scalar(
+                select(NotificationTemplate).where(
+                    NotificationTemplate.entity_id == ticket.entity_id,
+                    NotificationTemplate.event == fallback_event,
+                )
+            )
+        if template is None:
+            return 0
+        recipients = list(
+            (
+                await db.scalars(
+                    select(User)
+                    .options(selectinload(User.profile))
+                    .where(User.id.in_(recipient_ids), User.entity_id == ticket.entity_id, User.is_active.is_(True))
+                )
+            ).all()
+        )
+        env = SandboxedEnvironment()
+        sent = 0
+        for recipient in recipients:
+            is_requester = (recipient.profile.rights or {}).get("ticket:own_only") is True
+            if include_private and is_requester:
+                continue
+            context = {"ticket": _notification_ticket(ticket, requester=is_requester), "user": recipient, "event": event}
+            message = EmailMessage()
+            message["From"] = get_settings().mail_from
+            message["To"] = recipient.email
+            message["Subject"] = env.from_string(template.subject).render(**context)
+            message.set_content(env.from_string(template.body_jinja).render(**context))
+            send_email(message)
+            sent += 1
+        return sent
 
 
 async def _auto_close_solved_tickets(auto_close_hours: int = 120) -> list[int]:

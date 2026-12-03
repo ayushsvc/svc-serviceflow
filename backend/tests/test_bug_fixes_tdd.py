@@ -9,7 +9,7 @@ from sqlalchemy.pool import NullPool
 from app.core.config import get_settings
 from app.deps import current_user, get_db
 from app.main import app
-from app.models import Entity, Profile, TicketTypeDefinition, User
+from app.models import Entity, Group, GroupMember, Profile, Ticket, TicketActor, TicketTypeDefinition, User
 from app.seed import seed_entity_defaults, seed_ticket_type_field_defaults
 from app.services.content import sanitize_ticket_description
 
@@ -154,3 +154,234 @@ def test_rich_text_description_preserves_paragraphs_bold_and_italic() -> None:
     assert "<i>italic text</i>" in cleaned
     assert "<p>Line one" in cleaned
     assert "<p>Line two" in cleaned
+
+
+@pytest.mark.asyncio
+async def test_queue_counts_do_not_double_count_tickets_assigned_to_both_user_and_team(tdd_http) -> None:
+    db = tdd_http["db"]
+    entity = tdd_http["entity"]
+    requester = tdd_http["requester"]
+    client = tdd_http["client"]
+
+    tech_profile = Profile(
+        name=f"TDD Tech {uuid4().hex}",
+        interface="helpdesk",
+        rights={"ticket:view_queue": True, "ticket:view_unassigned": False, "tickets:read": True, "tickets:update": True},
+    )
+    team = Group(name=f"Team Alpha {uuid4().hex}", entity_id=entity.id)
+    db.add_all([tech_profile, team])
+    await db.flush()
+
+    tech = User(
+        email=f"tdd-tech-{uuid4().hex}@example.test",
+        password_hash="test-only",
+        name="TDD Technician",
+        profile=tech_profile,
+        entity=entity,
+    )
+    db.add(tech)
+    await db.flush()
+    db.add(GroupMember(group_id=team.id, user_id=tech.id))
+
+    incident_type = await db.scalar(
+        select(TicketTypeDefinition).where(
+            TicketTypeDefinition.itil_class == "INCIDENT",
+            TicketTypeDefinition.is_active.is_(True),
+        )
+    )
+    assert incident_type is not None
+
+    t_mine_only = Ticket(
+        title="Mine only ticket",
+        description="Assigned to tech, no team",
+        entity_id=entity.id,
+        requester_id=requester.id,
+        assignee_id=tech.id,
+        ticket_type_id=incident_type.id,
+    )
+    t_team_only = Ticket(
+        title="Team only ticket",
+        description="Routed to team, unassigned",
+        entity_id=entity.id,
+        requester_id=requester.id,
+        assignee_id=None,
+        ticket_type_id=incident_type.id,
+    )
+    t_both = Ticket(
+        title="Assigned to me AND my team",
+        description="Must not be double-counted in My teams",
+        entity_id=entity.id,
+        requester_id=requester.id,
+        assignee_id=tech.id,
+        ticket_type_id=incident_type.id,
+    )
+    db.add_all([t_mine_only, t_team_only, t_both])
+    await db.flush()
+    db.add_all([
+        TicketActor(ticket_id=t_team_only.id, actor_type="GROUP", actor_id=team.id, role="ASSIGNEE"),
+        TicketActor(ticket_id=t_both.id, actor_type="GROUP", actor_id=team.id, role="ASSIGNEE"),
+    ])
+    await db.flush()
+
+    tdd_http["state"]["user"] = tech
+    counts_resp = await client.get("/api/v1/tickets/queue-counts")
+    assert counts_resp.status_code == 200, counts_resp.text
+    assert counts_resp.json() == {"all": 3, "mine": 2, "teams": 1, "unassigned": 0}
+
+
+@pytest.mark.asyncio
+async def test_rfc_change_ticket_visible_to_technician_creator_and_routed_to_team(tdd_http) -> None:
+    db = tdd_http["db"]
+    entity = tdd_http["entity"]
+    client = tdd_http["client"]
+
+    tech_profile = Profile(
+        name=f"TDD RFC Tech {uuid4().hex}",
+        interface="helpdesk",
+        rights={"ticket:view_queue": True, "ticket:view_unassigned": False, "tickets:read": True, "tickets:update": True},
+    )
+    team = Group(name=f"CAB Team {uuid4().hex}", entity_id=entity.id)
+    db.add_all([tech_profile, team])
+    await db.flush()
+
+    tech = User(
+        email=f"tdd-rfc-tech-{uuid4().hex}@example.test",
+        password_hash="test-only",
+        name="RFC Technician",
+        profile=tech_profile,
+        entity=entity,
+    )
+    db.add(tech)
+    await db.flush()
+    db.add(GroupMember(group_id=team.id, user_id=tech.id))
+
+    change_type = await db.scalar(
+        select(TicketTypeDefinition).where(
+            TicketTypeDefinition.itil_class == "CHANGE",
+            TicketTypeDefinition.is_active.is_(True),
+        )
+    )
+    assert change_type is not None
+    await db.flush()
+
+    # Requesters cannot specify team_id
+    tdd_http["state"]["user"] = tdd_http["requester"]
+    req_team_resp = await client.post(
+        "/api/v1/tickets",
+        json={
+            "title": "Blocked team override",
+            "description": "Requester cannot pick team",
+            "type": "INCIDENT",
+            "priority": "medium",
+            "team_id": team.id,
+        },
+    )
+    assert req_team_resp.status_code == 422
+
+    # Technician creates an RFC without choosing assignee/team -> visible immediately & routed to team
+    tdd_http["state"]["user"] = tech
+    create_resp = await client.post(
+        "/api/v1/tickets",
+        json={
+            "title": "Deploy the Invoice changes on PRD",
+            "description": "<p>RFC rollout plan</p>",
+            "type": "CHANGE",
+            "ticket_type_id": change_type.id,
+            "priority": 2,
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    rfc_id = create_resp.json()["id"]
+
+    # Visible in Technician ticket list, Change Calendar filter, and routed to team queue
+    list_resp = await client.get(f"/api/v1/tickets?ticket_type_id={change_type.id}&page_size=100")
+    assert list_resp.status_code == 200, list_resp.text
+    listed = {row["id"]: row for row in list_resp.json()["items"]}
+    assert rfc_id in listed
+    assert listed[rfc_id]["team_id"] == team.id
+
+    # Also verify a staff-requested ticket with NO team at all stays visible to its staff creator in All visible
+    no_team_tech = User(
+        email=f"tdd-solo-tech-{uuid4().hex}@example.test",
+        password_hash="test-only",
+        name="Solo Technician",
+        profile=tech_profile,
+        entity=entity,
+    )
+    other_entity = Entity(name=f"Isolated {uuid4().hex}")
+    db.add_all([no_team_tech, other_entity])
+    await db.flush()
+    solo_ticket = Ticket(
+        title="Unrouted RFC raised by tech",
+        description="Should still be visible to the creator",
+        type="CHANGE",
+        entity_id=entity.id,
+        requester_id=no_team_tech.id,
+        assignee_id=None,
+        ticket_type_id=change_type.id,
+    )
+    db.add(solo_ticket)
+    await db.flush()
+
+    tdd_http["state"]["user"] = no_team_tech
+    solo_list = await client.get("/api/v1/tickets?page_size=100")
+    assert solo_list.status_code == 200
+    assert solo_ticket.id in {row["id"] for row in solo_list.json()["items"]}
+
+
+@pytest.mark.asyncio
+async def test_ticket_timeline_records_all_activities_with_actor_and_timestamps(tdd_http) -> None:
+    db = tdd_http["db"]
+    client = tdd_http["client"]
+    staff = tdd_http["staff"]
+    requester = tdd_http["requester"]
+
+    tdd_http["state"]["user"] = requester
+    created = await client.post(
+        "/api/v1/tickets",
+        json={
+            "title": "Printer offline on 3rd floor",
+            "description": "<p>Cannot print PDF invoices.</p>",
+            "type": "INCIDENT",
+            "priority": "medium",
+        },
+    )
+    assert created.status_code == 201, created.text
+    ticket_id = created.json()["id"]
+
+    # Staff updates status, priority, assignee, proposes solution, and requester approves it
+    tdd_http["state"]["user"] = staff
+    patch_resp = await client.patch(
+        f"/api/v1/tickets/{ticket_id}",
+        json={"status": "ASSIGNED", "priority": 2, "assignee_id": staff.id},
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+
+    sol_resp = await client.post(
+        f"/api/v1/tickets/{ticket_id}/solutions",
+        json={"body": "Restarted print spooler service.", "solution_type": "FIX"},
+    )
+    assert sol_resp.status_code == 201, sol_resp.text
+
+    solve_resp = await client.patch(
+        f"/api/v1/tickets/{ticket_id}",
+        json={"status": "SOLVED"},
+    )
+    assert solve_resp.status_code == 200, solve_resp.text
+
+    tdd_http["state"]["user"] = requester
+    app_resp = await client.post(f"/api/v1/tickets/{ticket_id}/solutions/{sol_resp.json()['id']}/approve")
+    assert app_resp.status_code == 200, app_resp.text
+
+    timeline_resp = await client.get(f"/api/v1/tickets/{ticket_id}/timeline")
+    assert timeline_resp.status_code == 200, timeline_resp.text
+    events = timeline_resp.json()
+
+    activity_bodies = [item["body"] for item in events if item["kind"] == "activity"]
+    assert any("Created" in body or "Ticket created" in body for body in activity_bodies), events
+    assert any("Status" in body or "Priority" in body or "Assignee" in body for body in activity_bodies), events
+    assert any("approved" in body.lower() for body in activity_bodies), events
+    for item in events:
+        assert item.get("created_at"), f"Missing created_at timestamp on timeline item: {item}"
+        if item["kind"] == "activity":
+            assert item.get("actor_name"), f"Missing actor_name on activity item: {item}"

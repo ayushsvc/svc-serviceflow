@@ -3,7 +3,48 @@
 import { useCallback, useEffect, useState } from "react";
 import { Popover } from "./Popover";
 
-type NotificationItem = { id: string; ticket_id: number; ticket_title: string; kind: "reply" | "internal"; actor_name: string; summary: string; created_at: string };
+type NotificationKind =
+  | "reply"
+  | "internal"
+  | "created"
+  | "assigned"
+  | "status"
+  | "attachment"
+  | "solution"
+  | "approval"
+  | "activity";
+type NotificationItem = {
+  id: string;
+  ticket_id: number;
+  ticket_title: string;
+  kind: NotificationKind;
+  actor_name: string;
+  summary: string;
+  created_at: string;
+};
+
+function actionVerb(kind: NotificationKind): string {
+  switch (kind) {
+    case "internal":
+      return "added an internal update on";
+    case "created":
+      return "created";
+    case "assigned":
+      return "assigned";
+    case "status":
+      return "updated status on";
+    case "attachment":
+      return "updated attachments on";
+    case "solution":
+      return "updated solution on";
+    case "approval":
+      return "updated approval on";
+    case "activity":
+      return "updated";
+    default:
+      return "replied on";
+  }
+}
 type Props = {
   authorization: string;
   userId: number | undefined;
@@ -78,7 +119,7 @@ export default function NotificationBell({ authorization, userId, onOpenTicket, 
         <div className="notification-list" aria-live="polite">
           {state === "loading" && <p className="muted">Loading…</p>}
           {state === "error" && <p className="form-error" role="alert">Notifications could not be loaded. <button type="button" className="text-button" onClick={() => void load()}>Try again</button></p>}
-          {state === "ready" && items.length === 0 && <p className="muted">You are all caught up. Replies on your tickets will appear here.</p>}
+          {state === "ready" && items.length === 0 && <p className="muted">You are all caught up. Updates on your tickets will appear here.</p>}
           {items.map((item) => {
             const isNew = new Date(item.created_at).getTime() > seenAt;
             return <button
@@ -87,7 +128,7 @@ export default function NotificationBell({ authorization, userId, onOpenTicket, 
               className={`notification-item ${isNew ? "notification-new" : ""}`}
               onClick={() => { close(); onOpenTicket(item.ticket_id); }}
             >
-              <span className="notification-title">{item.actor_name} {item.kind === "internal" ? "added an internal update on" : "replied on"} #{item.ticket_id}</span>
+              <span className="notification-title">{item.actor_name} {actionVerb(item.kind)} #{item.ticket_id}</span>
               <span className="notification-body">{plain(item.summary)}</span>
               <span className="notification-meta">{item.ticket_title} · {ago(item.created_at)}</span>
             </button>;

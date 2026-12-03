@@ -20,6 +20,7 @@ from app.schemas_workflows import (
     TicketWorkflowWrite,
 )
 from app.services.audit import record_audit
+from app.workers.tasks import send_associated_notifications
 
 router = APIRouter(tags=["workflows"])
 SUPPORTED_RECORD_TYPES = {"ticket"}
@@ -177,6 +178,7 @@ async def create_approval(
     )
     await db.commit()
     await db.refresh(approval)
+    send_associated_notifications.delay(approval.record_id, user.id, "updated", include_private=True)
     return approval
 
 
@@ -241,4 +243,5 @@ async def decide_approval(
     )
     await db.commit()
     await db.refresh(approval)
+    send_associated_notifications.delay(approval.record_id, user.id, "updated", include_private=True)
     return approval

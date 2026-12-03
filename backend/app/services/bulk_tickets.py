@@ -34,7 +34,7 @@ from app.services.automation import calculate_sla_deadlines, conditions_match
 from app.services.content import sanitize_rich_text, sanitize_ticket_description
 from app.services.field_engine import field_role_for_user, get_type_fields, store_field_values, validate_custom_fields
 from app.services.tickets import calculate_priority, priority_urgency_impact, transition_status
-from app.workers.tasks import send_ticket_notification, send_user_ticket_notification
+from app.workers.tasks import send_associated_notifications, send_ticket_notification, send_user_ticket_notification
 
 BULK_RATE_LIMIT = 20
 BULK_RATE_WINDOW_SECONDS = 60
@@ -47,6 +47,8 @@ class TicketUpdateEffects:
     changed_values: dict[str, dict[str, Any]]
     assignee_notifications: list[tuple[int, str]]
     team_notifications: list[int]
+    actor_id: int | None = None
+    include_private: bool = False
 
 
 class BulkActionFailure(Exception):
@@ -534,12 +536,16 @@ async def apply_ticket_update(
                 )
             ).all()
         )
+    staff_only_keys = {"team_id", "sla_id", "flagged", "breach_code", "breach_reason"}
+    has_public = any(k not in staff_only_keys for k in changed_values)
     return TicketUpdateEffects(
         True,
         notifications,
         changed_values,
         assignee_notifications,
         team_notifications,
+        actor_id=user.id,
+        include_private=not has_public,
     )
 
 
@@ -552,6 +558,12 @@ def dispatch_ticket_update_effects(ticket_id: int, effects: TicketUpdateEffects)
         send_user_ticket_notification.delay(ticket_id, recipient_id, event)
     for recipient_id in effects.team_notifications:
         send_user_ticket_notification.delay(ticket_id, recipient_id, "team_assigned")
+    send_associated_notifications.delay(
+        ticket_id,
+        effects.actor_id,
+        "updated",
+        include_private=effects.include_private,
+    )
 
 
 def has_right(user: User, right: str) -> bool:

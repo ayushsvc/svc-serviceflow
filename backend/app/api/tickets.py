@@ -11,7 +11,8 @@ from app.models import AuditLog, BusinessRule, Category, Entity, Group, GroupMem
 from app.schemas_tickets import ActorCreate, ActorRead, AssignableUserRead, CascadeResolvePayload, CascadeResolveResult, CategoryCreate, CategoryRead, FollowupCreate, FollowupRead, GroupRead, KedbEntry, LinkCreate, LinkRead, ListProfileCreate, ListProfileRead, ListProfileUpdate, RequesterRead, SolutionCreate, SolutionRead, TaskCreate, TaskRead, TicketAssignRequest, TicketAssignResult, TicketBulkResult, TicketBulkUpdate, TicketCreate, TicketListResponse, TicketRead, TicketUpdate
 from app.services.automation import calculate_sla_deadlines, conditions_match
 from app.services.tickets import calculate_priority, priority_label, priority_options, priority_urgency_impact, requester_priority_value, transition_status
-from app.workers.tasks import send_ticket_notification
+from app.workers.tasks import send_associated_notifications, send_ticket_notification
+from app.services.activity import collect_diff_lookup_ids, format_audit_event, ticket_audit_filter
 from app.services.audit import record_audit
 from app.services.field_engine import REQUESTER_FORM_FIELDS, field_role_for_user, store_field_values, validate_custom_fields
 from app.services.content import is_polite_acknowledgment, rich_text_to_plain, sanitize_rich_text, sanitize_ticket_description
@@ -100,20 +101,30 @@ def ticket_visibility_scope(user: User, queue: str | None = None) -> ColumnEleme
         .where(GroupMember.user_id == user.id, Group.entity_id == user.entity_id)
         .correlate(None)
     )
+    explicit_user_ticket_ids = (
+        select(TicketActor.ticket_id)
+        .where(TicketActor.actor_type == "USER", TicketActor.actor_id == user.id)
+        .correlate(None)
+    )
     route_team_id = ticket_route_team_id()
     assigned_to_team = route_team_id.in_(user_group_ids)
     assigned_to_user = Ticket.assignee_id == user.id
+    requester_or_actor = or_(
+        Ticket.requester_id == user.id,
+        Ticket.id.in_(explicit_user_ticket_ids),
+    )
     unassigned = unassigned_predicate() if has_profile_right(user, "ticket:view_unassigned") else false()
     if queue == "mine":
         return and_(assigned_to_user, or_(route_team_id.is_(None), assigned_to_team))
     if queue == "teams":
-        return assigned_to_team
+        return and_(assigned_to_team, or_(Ticket.assignee_id.is_(None), Ticket.assignee_id != user.id))
     if queue == "unassigned":
         return unassigned
     return or_(
         and_(assigned_to_user, or_(route_team_id.is_(None), assigned_to_team)),
         assigned_to_team,
         unassigned,
+        requester_or_actor,
     )
 
 
@@ -449,7 +460,7 @@ async def list_tickets(
     conditions.append(ticket_visibility_scope(user, queue))
     filters = coerce_filters(extra).with_basics(ticket_status, priority, search)
     conditions.extend(await ticket_filter_conditions(db, user, filters))
-    base = select(Ticket, User).join(User, User.id == Ticket.requester_id).where(*conditions)
+    base = select(Ticket, User, ticket_route_team_id().label("route_team_id")).join(User, User.id == Ticket.requester_id).where(*conditions)
     total = await db.scalar(select(func.count()).select_from(base.subquery())) or 0
     order_column = sort_columns[sort]
     order_expression = order_column.asc() if direction == "asc" else desc(order_column)
@@ -459,6 +470,7 @@ async def list_tickets(
             **{column: getattr(ticket, column) for column in TicketRead.model_fields if hasattr(ticket, column)},
             "description": sanitize_rich_text(ticket.description or ""),
             "status_label": status_label(ticket.status),
+            "team_id": route_team_id if user.profile.interface != "self_service" else None,
             "requester_name": requester.name if user.profile.interface != "self_service" else None,
             "requester_active": requester.is_active if user.profile.interface != "self_service" else None,
             "requester_vip": False if user.profile.interface != "self_service" else None,
@@ -468,7 +480,7 @@ async def list_tickets(
                 requester=field_role_for_user(user) == "Requester",
             ),
         }
-        for ticket, requester in result.all()
+        for ticket, requester, route_team_id in result.all()
     ]
     return {
         "items": rows,
@@ -819,6 +831,8 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
             )
         if payload.category_id is not None:
             raise HTTPException(status_code=422, detail="Requesters cannot set a category")
+        if payload.team_id is not None:
+            raise HTTPException(status_code=422, detail="Requesters cannot set a team")
         field_values["priority"] = selected_priority
         trusted_field_values = {"user": user.id, "organisation": user.entity_id}
     elif payload.priority is not None:
@@ -833,24 +847,32 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
         payload.description = sanitize_ticket_description(payload.description)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    ticket_type_id = payload.ticket_type_id or await db.scalar(select(TicketTypeDefinition.id).where(
-        TicketTypeDefinition.itil_class == (
-            payload.type if payload.type in {"INCIDENT", "REQUEST", "PROBLEM", "CHANGE", "DEMAND"} else "REQUEST"
-        ),
-        (TicketTypeDefinition.entity_id == user.entity_id) | (TicketTypeDefinition.entity_id.is_(None)),
-        TicketTypeDefinition.is_active.is_(True),
-    ))
-    if ticket_type_id is None:
+    ticket_type = (
+        await db.scalar(
+            select(TicketTypeDefinition).where(
+                TicketTypeDefinition.id == payload.ticket_type_id,
+                (TicketTypeDefinition.entity_id == user.entity_id) | (TicketTypeDefinition.entity_id.is_(None)),
+                TicketTypeDefinition.is_active.is_(True),
+            )
+        )
+        if payload.ticket_type_id
+        else await db.scalar(
+            select(TicketTypeDefinition).where(
+                TicketTypeDefinition.itil_class == (
+                    payload.type if payload.type in {"INCIDENT", "REQUEST", "PROBLEM", "CHANGE", "DEMAND"} else "REQUEST"
+                ),
+                (TicketTypeDefinition.entity_id == user.entity_id) | (TicketTypeDefinition.entity_id.is_(None)),
+                TicketTypeDefinition.is_active.is_(True),
+            )
+        )
+    )
+    if ticket_type is None:
         raise HTTPException(status_code=422, detail="A valid ticket type is required")
+    ticket_type_id = ticket_type.id
     if is_requester:
         if payload.type not in {"INCIDENT", "REQUEST", "PROBLEM", "DEMAND"}:
             raise HTTPException(status_code=422, detail="Requesters cannot create this ticket type")
-        ticket_type = await db.scalar(select(TicketTypeDefinition).where(
-            TicketTypeDefinition.id == ticket_type_id,
-            (TicketTypeDefinition.entity_id == user.entity_id) | (TicketTypeDefinition.entity_id.is_(None)),
-            TicketTypeDefinition.is_active.is_(True),
-        ))
-        if ticket_type is None or ticket_type.itil_class != payload.type:
+        if ticket_type.itil_class != payload.type:
             raise HTTPException(status_code=422, detail="Ticket type is not available in the self-service portal")
     requester_id = user.id
     if not is_requester and payload.requester_id is not None:
@@ -880,6 +902,8 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
         raise HTTPException(status_code=403, detail="SLA override permission required")
     if payload.assignee_id is not None and await db.scalar(select(User).where(User.id == payload.assignee_id, User.entity_id == user.entity_id, User.is_active.is_(True))) is None:
         raise HTTPException(status_code=422, detail="Assignee is outside your entity or inactive")
+    if payload.team_id is not None and await db.scalar(select(Group).where(Group.id == payload.team_id, Group.entity_id == user.entity_id)) is None:
+        raise HTTPException(status_code=422, detail="Team is outside your entity")
     urgency = payload.urgency if payload.urgency is not None else 3
     impact = payload.impact if payload.impact is not None else 3
     if selected_priority is not None:
@@ -893,7 +917,7 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
             priority = calculate_priority(urgency, impact)
     ticket = Ticket(
         **payload.model_dump(
-            exclude={"type", "sla_id", "requester_id", "ticket_type_id", "custom_fields", "priority", "urgency", "impact"}
+            exclude={"type", "sla_id", "requester_id", "ticket_type_id", "team_id", "custom_fields", "priority", "urgency", "impact"}
         ),
         type=payload.type,
         urgency=urgency,
@@ -983,18 +1007,55 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
                 priority_sla.ttr_minutes,
                 priority_sla.calendar,
             )
+    if assigned_group_id is None and payload.team_id is not None:
+        assigned_group_id = payload.team_id
+    if assigned_group_id is None and (ticket_type.default_team_id or ticket_type.group_id):
+        candidate_group_id = ticket_type.default_team_id or ticket_type.group_id
+        if candidate_group_id is not None and await db.scalar(
+            select(Group.id).where(Group.id == candidate_group_id, Group.entity_id == user.entity_id)
+        ) is not None:
+            assigned_group_id = candidate_group_id
+    if assigned_group_id is None and ticket.type == "CHANGE" and ticket.assignee_id is None:
+        assigned_group_id = await db.scalar(
+            select(GroupMember.group_id)
+            .join(Group, Group.id == GroupMember.group_id)
+            .where(GroupMember.user_id == user.id, Group.entity_id == user.entity_id)
+            .order_by(Group.id)
+            .limit(1)
+        )
+        if assigned_group_id is None:
+            assigned_group_id = await db.scalar(
+                select(Group.id).where(Group.entity_id == user.entity_id).order_by(Group.id).limit(1)
+            )
     db.add(TicketActor(ticket_id=ticket.id, actor_type="USER", actor_id=requester_id, role="REQUESTER"))
     if assigned_group_id is not None:
         db.add(TicketActor(ticket_id=ticket.id, actor_type="GROUP", actor_id=assigned_group_id, role="ASSIGNEE"))
     await store_field_values(db, ticket, field_values)
     await db.commit()
     await db.refresh(ticket)
-    await record_audit(db, entity="ticket", entity_id=ticket.id, action="created", actor_id=user.id, diff={"status": ticket.status})
+    await record_audit(
+        db,
+        entity="ticket",
+        entity_id=ticket.id,
+        action="created",
+        actor_id=user.id,
+        diff={
+            "status": ticket.status,
+            "type": ticket.type,
+            "priority": ticket.priority,
+            "assignee_id": ticket.assignee_id,
+            "team_id": assigned_group_id,
+        },
+    )
     await db.commit()
     send_ticket_notification.delay(ticket.id, "created")
+    send_associated_notifications.delay(ticket.id, user.id, "created", include_private=False)
     if ticket.assignee_id is not None:
         send_ticket_notification.delay(ticket.id, "assigned")
-    return ticket_response_data(ticket, user)
+    result = ticket_response_data(ticket, user)
+    if not is_requester:
+        result["team_id"] = assigned_group_id
+    return result
 
 
 @router.post("/tickets/{ticket_id}/claim", response_model=TicketRead)
@@ -1139,6 +1200,7 @@ async def add_actor(ticket_id: int, payload: ActorCreate, user: CurrentUser, db:
     await db.refresh(actor)
     await record_audit(db, entity="ticket_actor", entity_id=actor.id, action="created", actor_id=user.id, diff={"ticket_id": ticket.id, "role": actor.role})
     await db.commit()
+    send_associated_notifications.delay(ticket.id, user.id, "assigned", include_private=True)
     return actor
 
 
@@ -1206,6 +1268,9 @@ async def add_followup(ticket_id: int, payload: FollowupCreate, user: CurrentUse
     # An attachment-only reply notifies after its first attachment is stored (see api/attachments.py).
     if not followup.is_private and followup.body:
         send_ticket_notification.delay(ticket.id, "public_reply")
+        send_associated_notifications.delay(ticket.id, user.id, "public_reply", include_private=False)
+    elif followup.is_private and followup.body:
+        send_associated_notifications.delay(ticket.id, user.id, "updated", include_private=True)
     return followup
 
 
@@ -1258,6 +1323,7 @@ async def propose_solution(ticket_id: int, payload: SolutionCreate, user: Curren
     await db.refresh(solution)
     await record_audit(db, entity="ticket_solution", entity_id=solution.id, action="proposed", actor_id=user.id, diff={"ticket_id": ticket_id, "status": solution.status})
     await db.commit()
+    send_associated_notifications.delay(ticket_id, user.id, "updated", include_private=False)
     return solution
 
 
@@ -1279,6 +1345,7 @@ async def approve_solution(ticket_id: int, solution_id: int, user: CurrentUser, 
     await db.refresh(solution)
     await record_audit(db, entity="ticket_solution", entity_id=solution.id, action="approved", actor_id=user.id, diff={"ticket_id": ticket.id, "status": solution.status})
     await db.commit()
+    send_associated_notifications.delay(ticket.id, user.id, "solved", include_private=False)
     return solution
 
 
@@ -1416,25 +1483,135 @@ async def link_ticket(ticket_id: int, payload: LinkCreate, user: CurrentUser, db
 
 @router.get("/tickets/{ticket_id}/timeline")
 async def timeline(ticket_id: int, user: CurrentUser, db: DbSession) -> list[dict[str, object]]:
-    await scoped_ticket(ticket_id, user, db)
+    ticket = await scoped_ticket(ticket_id, user, db)
     staff = can_see_private_items(user)
-    followups = await db.scalars(select(TicketFollowup).where(TicketFollowup.ticket_id == ticket_id, live_followup_filter()).order_by(TicketFollowup.created_at))
-    tasks = await db.scalars(select(TicketTask).where(TicketTask.ticket_id == ticket_id).order_by(TicketTask.created_at)) if staff else []
-    solutions = await db.scalars(select(TicketSolution).where(TicketSolution.ticket_id == ticket_id).order_by(TicketSolution.created_at))
+    followups = list(
+        (
+            await db.scalars(
+                select(TicketFollowup)
+                .where(TicketFollowup.ticket_id == ticket_id, live_followup_filter())
+                .order_by(TicketFollowup.created_at)
+            )
+        ).all()
+    )
+    tasks = list(
+        (
+            await db.scalars(
+                select(TicketTask).where(TicketTask.ticket_id == ticket_id).order_by(TicketTask.created_at)
+            )
+        ).all()
+    ) if staff else []
+    solutions = list(
+        (
+            await db.scalars(
+                select(TicketSolution).where(TicketSolution.ticket_id == ticket_id).order_by(TicketSolution.created_at)
+            )
+        ).all()
+    )
+    audits = list(
+        (
+            await db.scalars(
+                select(AuditLog).where(ticket_audit_filter(ticket_id)).order_by(AuditLog.ts, AuditLog.id)
+            )
+        ).all()
+    )
     attached = dict((await db.execute(
         select(TicketDocument.followup_id, func.count(TicketDocument.id))
         .where(TicketDocument.ticket_id == ticket_id, TicketDocument.removed_at.is_(None), TicketDocument.followup_id.is_not(None), visible_document_filter(user))
         .group_by(TicketDocument.followup_id)
     )).all())
-    followup_items = [item for item in followups if not item.is_private or staff]
-    events = [
-        {
-            "kind": "followup", "id": item.id,
-            "body": item.body or f"Attached {attached.get(item.id, 0)} file{'' if attached.get(item.id, 0) == 1 else 's'}",
-            "author_id": item.author_id, "private": item.is_private, "created_at": item.created_at,
-        }
-        for item in followup_items if item.body or attached.get(item.id, 0)
-    ]
-    events += [{"kind": "task", "id": item.id, "body": item.body, "state": item.state, "created_at": item.created_at} for item in tasks]
-    events += [{"kind": "solution", "id": item.id, "body": item.body, "state": item.status, "author_id": item.author_id, "created_at": item.created_at} for item in solutions]
+
+    user_ids, group_ids = collect_diff_lookup_ids(audits)
+    user_ids.add(ticket.requester_id)
+    user_ids.update(item.author_id for item in followups if item.author_id)
+    user_ids.update(item.assignee_id for item in tasks if item.assignee_id)
+    user_ids.update(item.author_id for item in solutions if item.author_id)
+    user_names = (
+        dict((await db.execute(select(User.id, User.name).where(User.id.in_(user_ids)))).all())
+        if user_ids
+        else {}
+    )
+    group_names = (
+        dict((await db.execute(select(Group.id, Group.name).where(Group.id.in_(group_ids)))).all())
+        if group_ids
+        else {}
+    )
+    private_followup_ids = {item.id for item in followups if item.is_private}
+
+    has_audit_updates = any(audit.entity == "ticket" and audit.action != "created" for audit in audits)
+    events: list[dict[str, object]] = []
+    for item in followups:
+        if item.is_private and not staff:
+            continue
+        if (
+            has_audit_updates
+            and item.is_private
+            and (item.body.startswith("<p>Ticket updated (") or item.body.startswith("Ticket updated ("))
+        ):
+            continue
+        attach_count = attached.get(item.id, 0)
+        if not (item.body or attach_count):
+            continue
+        events.append({
+            "kind": "followup",
+            "id": item.id,
+            "label": "Internal note" if item.is_private else "Reply",
+            "body": item.body or f"Attached {attach_count} file{'' if attach_count == 1 else 's'}",
+            "author_id": item.author_id,
+            "actor_name": user_names.get(item.author_id, "Unknown"),
+            "private": item.is_private,
+            "created_at": item.created_at,
+        })
+
+    for item in tasks:
+        events.append({
+            "kind": "task",
+            "id": item.id,
+            "label": f"Task ({item.state})",
+            "body": item.body,
+            "state": item.state,
+            "actor_name": user_names.get(item.assignee_id) if item.assignee_id else None,
+            "private": True,
+            "created_at": item.created_at,
+        })
+
+    for item in solutions:
+        events.append({
+            "kind": "solution",
+            "id": item.id,
+            "label": f"Solution ({item.status.title()})",
+            "body": item.body,
+            "state": item.status,
+            "author_id": item.author_id,
+            "actor_name": user_names.get(item.author_id, "Support Team"),
+            "private": False,
+            "created_at": item.created_at,
+        })
+
+    has_created_audit = False
+    for audit in audits:
+        if audit.entity == "ticket" and audit.action == "created":
+            has_created_audit = True
+        formatted = format_audit_event(
+            audit,
+            user_names.get(audit.actor_id) if audit.actor_id is not None else None,
+            user_names=user_names,
+            group_names=group_names,
+            private_followup_ids=private_followup_ids,
+            include_private=staff,
+        )
+        if formatted is not None:
+            events.append(formatted)
+
+    if not has_created_audit:
+        events.append({
+            "kind": "activity",
+            "label": "Ticket created",
+            "body": f"Created ticket (Status: {status_label(ticket.status)}, Priority: P{ticket.priority})",
+            "actor_id": ticket.requester_id,
+            "actor_name": user_names.get(ticket.requester_id, "Requester"),
+            "private": False,
+            "created_at": ticket.opened_at,
+        })
+
     return sorted(events, key=lambda event: event["created_at"])

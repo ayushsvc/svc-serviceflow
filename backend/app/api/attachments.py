@@ -28,7 +28,7 @@ from app.services.attachments import (
     validate_attachment,
 )
 from app.services.audit import record_audit
-from app.workers.tasks import send_ticket_notification
+from app.workers.tasks import send_associated_notifications, send_ticket_notification
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["attachments"])
@@ -211,6 +211,12 @@ async def upload_document(
     await db.refresh(record)
     if followup is not None and first_for_reply and not followup.is_private and followup.body == "":
         send_ticket_notification.delay(ticket.id, "public_reply")
+    send_associated_notifications.delay(
+        ticket.id,
+        user.id,
+        "updated",
+        include_private=bool(task is not None or (followup is not None and followup.is_private)),
+    )
     return document_view(record, user.name, user, ticket)
 
 
@@ -261,3 +267,9 @@ async def remove_document(ticket_id: int, document_id: int, user: CurrentUser, d
         },
     )
     await db.commit()
+    send_associated_notifications.delay(
+        ticket.id,
+        user.id,
+        "updated",
+        include_private=bool(document.task_id is not None),
+    )

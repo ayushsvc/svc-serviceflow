@@ -27,6 +27,7 @@ import NotificationBell from "./components/NotificationBell";
 import InvitationAccept from "./components/InvitationAccept";
 import UserManagementPanel from "./components/UserManagementPanel";
 import { AttachmentItem, revokePreview, unsentCount, uploadItems } from "./lib/attachments";
+import { htmlToPlainText } from "./lib/richtext";
 import { formatTicketTypeLabel } from "./lib/ticketTypes";
 
 type TokenPair = { access_token: string; refresh_token: string };
@@ -87,7 +88,7 @@ type Ticket = {
     resolution_breached?: boolean;
   } | null;
 };
-type TimelineItem = { kind: string; body: string; created_at: string; state?: string; is_private?: boolean };
+type TimelineItem = { kind: string; body: string; created_at: string; state?: string; is_private?: boolean; private?: boolean; actor_name?: string | null; label?: string | null };
 type CurrentUser = { id: number; name: string; email: string; entity_id?: number; entity?: { id: number; name: string } | null; profile: { name: string; interface: string; rights?: Record<string, boolean> } };
 type Requester = { id: number; name: string; email: string };
 type Category = { id: number; name: string };
@@ -638,9 +639,13 @@ function TicketWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser?.id, authFetch]);
   function navigateTo(label: string) {
+    if (requesterAccess && label === "Change Calendar") return;
     setActiveNav(label);
     setMobileNavOpen(false);
   }
+  useEffect(() => {
+    if (requesterAccess && activeNav === "Change Calendar") setActiveNav("Tickets");
+  }, [requesterAccess, activeNav]);
   const navItems: NavEntry[] = [
     {
       icon: "ticket", label: "Tickets", badge: tickets.filter((ticket) => !["SOLVED", "CLOSED"].includes(ticket.status)).length,
@@ -666,7 +671,7 @@ function TicketWorkspace({
         ...(currentUser.profile.rights?.["*"] ? [{ key: "users", label: "Users", active: peopleView === "users", onSelect: () => setPeopleView("users") }] : []),
       ] : undefined,
     },
-    { icon: "calendar", label: "Change Calendar" },
+    ...(!requesterAccess ? [{ icon: "calendar", label: "Change Calendar" }] : []),
     { icon: "chart", label: "Reports" },
     ...(currentUser?.profile.interface === "helpdesk" ? [{ icon: "ticket", label: "Approvals" }, ...(currentUser.profile.name === "Administrator" ? [{ icon: "settings", label: "Workflows" }] : [])] : []),
   ];
@@ -1087,7 +1092,7 @@ function TicketWorkspace({
   }
 
   function closeCreate() {
-    if (unsentCount(attachmentItems) > 0 && !window.confirm("Some attachments have not been sent. Leave without sending them?")) return;
+    if (unsentCount(attachmentItems) > 0 && !window.confirm("Some attachments are not saved. Are you sure you want to leave without saving them?")) return;
     attachmentItems.forEach(revokePreview);
     setAttachmentItems([]);
     setCreatedTicket(null);
@@ -1095,7 +1100,10 @@ function TicketWorkspace({
   }
 
   function renderTicketColumn(ticket: Ticket, column: TicketListColumn) {
-    if (column === "title") return <div className="ticket-cell"><strong className="ticket-title-row"><span className="ticket-id-tag font-mono">#{ticket.id}</span> {ticket.requester_vip && <span className="badge-vip">VIP</span>}{ticket.flagged && <span className="badge-flag">Flagged</span>}{ticket.requester_active === false && <span className="badge-inactive">Inactive</span>}<span>{ticket.title}</span></strong><span>{ticket.description.slice(0, 62)}{ticket.description.length > 62 ? "…" : ""}</span></div>;
+    if (column === "title") {
+      const snippet = htmlToPlainText(ticket.description);
+      return <div className="ticket-cell"><strong className="ticket-title-row"><span className="ticket-id-tag font-mono">#{ticket.id}</span> {ticket.requester_vip && <span className="badge-vip">VIP</span>}{ticket.flagged && <span className="badge-flag">Flagged</span>}{ticket.requester_active === false && <span className="badge-inactive">Inactive</span>}<span>{ticket.title}</span></strong><span>{snippet.slice(0, 62)}{snippet.length > 62 ? "…" : ""}</span></div>;
+    }
     if (column === "id") return <span className="ticket-id-tag font-mono">#{ticket.id}</span>;
     if (column === "status") return <span className={`status status-${ticket.status.toLowerCase()}`}><i />{ticket.status_label ?? statusLabels[ticket.status] ?? ticket.status}</span>;
     if (column === "priority") {
@@ -1153,7 +1161,6 @@ function TicketWorkspace({
         {({ close }) => <>
           <div className="workspace-menu-heading"><span className="avatar avatar-indigo">SI</span><span><strong>Service desk</strong><small>{currentUser?.email ?? "Operations workspace"}</small></span><span className="menu-check"><Icon name="check" /></span></div>
           <div className="workspace-menu-divider" />
-          <button type="button" role="menuitem" onClick={() => { close(); navigateTo("Overview"); }}><Icon name="grid" /><span>Workspace overview</span></button>
           {canAccessAdministration && <button type="button" role="menuitem" onClick={() => { close(); navigateTo("Settings"); }}><Icon name="settings" /><span>Administration</span></button>}
           <button type="button" role="menuitem" onClick={() => { close(); void onSignOut(); }}><span className="menu-signout">↗</span><span>Sign out</span></button>
         </>}
@@ -1176,7 +1183,7 @@ function TicketWorkspace({
             </button>
           )}<button type="button" className="theme-toggle-btn" title={`Switch to ${resolvedTheme === "dark" ? "light" : "dark"} mode`} aria-label="Toggle theme" onClick={onToggleTheme}><Icon name={resolvedTheme === "dark" ? "sun" : "moon"} /></button><NotificationBell authorization={apiAuthorization} userId={currentUser?.id} fetchFn={authFetch} onOpenTicket={(id) => { setActiveNav("Tickets"); void authFetch(`/api/v1/tickets/${id}`).then(async (response) => { if (response.ok) await selectTicket((await response.json()) as Ticket); else showToast("error", "That ticket is no longer available to you."); }); }} /><ProfileMenu user={currentUser} authorization={apiAuthorization} onSignOut={onSignOut} /></div></header>
       <div className="page-content">
-        {activeNav === "Settings" ? <SettingsPanel currentUser={currentUser} adminToken={token} themeMode={themeMode} onThemeChange={onThemeChange} /> : activeNav === "Workflows" ? <WorkflowPanel token={token} /> : activeNav === "Approvals" ? <ApprovalsPanel token={token} currentUser={currentUser} /> : activeNav === "Change Calendar" ? <ChangeCalendarPanel tickets={tickets} onSelectTicket={selectTicket} authFetch={authFetch} onRefreshTickets={loadTickets} /> : activeNav === "Overview" ? <OverviewPanel tickets={tickets} openCount={openCount} resolvedCount={resolvedCount} highPriorityCount={highPriorityCount} analytics={analytics} onRefresh={loadAnalytics} /> : activeNav === "People" ? <PeoplePanel currentUser={currentUser} requesters={requesters} agents={agents} view={peopleView} token={token} /> : activeNav === "Reports" ? <ReportsPanel tickets={tickets} priorityOptions={priorityOptions} requester={requesterAccess} analytics={analytics} onRefresh={loadAnalytics} /> : <>
+        {activeNav === "Settings" ? <SettingsPanel currentUser={currentUser} adminToken={token} themeMode={themeMode} onThemeChange={onThemeChange} /> : activeNav === "Workflows" ? <WorkflowPanel token={token} /> : activeNav === "Approvals" ? <ApprovalsPanel token={token} currentUser={currentUser} /> : !requesterAccess && activeNav === "Change Calendar" ? <ChangeCalendarPanel tickets={tickets} onSelectTicket={selectTicket} authFetch={authFetch} onRefreshTickets={loadTickets} teams={groups} agents={agents} changeTypeId={ticketTypes.find((item) => item.itil_class === "CHANGE")?.id ?? 4} /> : activeNav === "Overview" ? <OverviewPanel tickets={tickets} openCount={openCount} resolvedCount={resolvedCount} highPriorityCount={highPriorityCount} analytics={analytics} onRefresh={loadAnalytics} /> : activeNav === "People" ? <PeoplePanel currentUser={currentUser} requesters={requesters} agents={agents} view={peopleView} token={token} /> : activeNav === "Reports" ? <ReportsPanel tickets={tickets} priorityOptions={priorityOptions} requester={requesterAccess} analytics={analytics} onRefresh={loadAnalytics} /> : <>
         <div className="page-heading"><div><p className="kicker">Service Operations</p><h1>{activeNav === "Tickets" ? "Tickets" : activeNav}</h1><p className="subheading">{currentUser?.profile.interface === "self_service" ? "Report an incident or request a service, then track your tickets here." : queueAccess ? "Tickets assigned to you, your teams, or awaiting a technician." : "Manage, prioritize, and resolve requests across your organization."}</p></div><button className="primary-button" onClick={() => setShowCreate(true)}><span>+</span> Create ticket</button></div>
         <div className="metric-row"><div className="metric"><span className="metric-label">Open tickets</span><strong>{openCount}</strong><small className="metric-up">+12% <span>vs last week</span></small></div><div className="metric"><span className="metric-label">Awaiting response</span><strong>{tickets.filter((ticket) => ticket.status === "PENDING").length}</strong><small>Needs attention</small></div><div className="metric"><span className="metric-label">SLA compliance</span><strong>94.2%</strong><small className="metric-up">+2.4% <span>vs last month</span></small></div><div className="metric"><span className="metric-label">Avg. resolution</span><strong>6h 24m</strong><small>Across all tickets</small></div></div>
         <section className="table-card">
@@ -1399,7 +1406,7 @@ function TicketWorkspace({
           {canUpdateTickets && selected.status === "SOLVED" && <><button className="secondary-button" title="Close ticket" onClick={() => void quickUpdateStatus(selected, "CLOSED")}>Close</button><button className="secondary-button" title="Reopen ticket" onClick={() => void quickUpdateStatus(selected, "ASSIGNED")}>Reopen</button></>}
           <TicketActionsMenu ticket={selected} authorization={apiAuthorization} canAssign={canAssignTickets} canUpdate={canUpdateTickets} staff={!requesterAccess} priorityOptions={priorityOptions} ticketTypes={ticketTypes} onAssign={() => setAssignmentPickerTicketId(selected.id)} onSuccess={async (message) => { showToast("success", message); await Promise.all([selectTicket(selected), loadTickets()]); }} onError={(message) => showToast("error", message)} />
         </div>
-      </div><div className="assignment-summary"><span>Raised by: <strong>{selected.requester_name ?? "Unknown"}</strong></span><span>Assigned to: <strong>{selected.assignee_name || (selected.assignee_id ? `User #${selected.assignee_id}` : "Unassigned")}</strong></span><span>Type: <strong>{ticketTypes.find((item) => item.id === selected.ticket_type_id)?.name ?? "—"}</strong></span><span>Created: <strong>{new Date(selected.opened_at).toLocaleString()}</strong></span><span>Priority: <strong>{selected.priority_label ?? `Priority ${selected.priority}`}{requesterAccess ? "" : ` (${selected.priority})`}</strong></span>{!requesterAccess && <span>Team: <strong>{selected.team_name || "Unassigned"}</strong></span>}</div><DrawerTabs tab={drawerTab} onChange={setDrawerTab} /><div className="drawer-content"><TabPanel tabId="details" tab={drawerTab}><TicketDetailsTab ticket={selected} authorization={apiAuthorization} staff={!requesterAccess} categories={categories} ticketTypes={ticketTypes} entityName={entityName} onRefresh={() => selectTicket(selected)} /></TabPanel><TabPanel tabId="activity" tab={drawerTab}><section className="drawer-section"><h3>Description</h3><SafeHtml className="ticket-description" html={selected.description} /></section><TicketAttachments ticketId={selected.id} headers={apiHeaders} /><section className="drawer-section"><h3>Conversation</h3><div className="timeline">{timeline.map((item, index) => <article key={`${item.kind}-${index}`} className={item.is_private ? "private-note" : ""}><span className="timeline-dot" /><div className="timeline-head"><strong>{item.is_private ? "Internal note" : item.kind}</strong><time>{new Date(item.created_at).toLocaleString()}</time></div><p>{item.body}</p></article>)}{!timeline.length && <p className="muted">No activity yet.</p>}</div></section><ReplyComposer ticketId={selected.id} headers={apiHeaders} onSent={() => selectTicket(selected)} /><section className="drawer-section metadata"><h3>Ticket details</h3><dl><div><dt>Requester</dt><dd>{selected.requester_name ?? "Unknown"}</dd></div><div><dt>Category</dt><dd>{selected.category_id ? `Category ${selected.category_id}` : "Uncategorized"}</dd></div><div><dt>Opened</dt><dd>{new Date(selected.opened_at).toLocaleDateString()}</dd></div><div><dt>Assignee</dt><dd>{selected.assignee_name || (selected.assignee_id ? `User #${selected.assignee_id}` : "Unassigned")}</dd></div>{!requesterAccess && <div><dt>Team</dt><dd>{selected.team_name || "Unassigned"}</dd></div>}</dl></section></TabPanel><TabPanel tabId="links" tab={drawerTab}><TicketLinksTab ticketId={selected.id} ticketTitle={selected.title} authorization={apiAuthorization} onRefreshTicket={() => selectTicket(selected)} showToast={showToast} /></TabPanel><TabPanel tabId="solutions" tab={drawerTab}><TicketSolutionsTab ticketId={selected.id} ticketTitle={selected.title} authorization={apiAuthorization} onRefreshTicket={() => selectTicket(selected)} showToast={showToast} /></TabPanel></div></aside>}
+      </div><div className="assignment-summary"><span>Raised by: <strong>{selected.requester_name ?? "Unknown"}</strong></span><span>Assigned to: <strong>{selected.assignee_name || (selected.assignee_id ? `User #${selected.assignee_id}` : "Unassigned")}</strong></span><span>Type: <strong>{ticketTypes.find((item) => item.id === selected.ticket_type_id)?.name ?? "—"}</strong></span><span>Created: <strong>{new Date(selected.opened_at).toLocaleString()}</strong></span><span>Priority: <strong>{selected.priority_label ?? `Priority ${selected.priority}`}{requesterAccess ? "" : ` (${selected.priority})`}</strong></span>{!requesterAccess && <span>Team: <strong>{selected.team_name || "Unassigned"}</strong></span>}</div><DrawerTabs tab={drawerTab} onChange={setDrawerTab} /><div className="drawer-content"><TabPanel tabId="details" tab={drawerTab}><TicketDetailsTab ticket={selected} authorization={apiAuthorization} staff={!requesterAccess} categories={categories} ticketTypes={ticketTypes} entityName={entityName} onRefresh={() => selectTicket(selected)} /></TabPanel><TabPanel tabId="activity" tab={drawerTab}><section className="drawer-section"><h3>Description</h3><SafeHtml className="ticket-description" html={selected.description} /></section><TicketAttachments ticketId={selected.id} headers={apiHeaders} /><section className="drawer-section"><h3>Activity &amp; Conversation</h3><div className="timeline">{timeline.map((item, index) => { const isPrivate = Boolean(item.private ?? item.is_private); const label = isPrivate ? "Internal note" : (item.label ?? (item.kind === "followup" ? "Reply" : item.kind)); return <article key={`${item.kind}-${index}`} className={isPrivate ? "private-note" : ""}><span className="timeline-dot" /><div className="timeline-head"><strong>{label}{item.actor_name ? ` · ${item.actor_name}` : ""}</strong><time>{new Date(item.created_at).toLocaleString()}</time></div><p>{htmlToPlainText(item.body)}</p></article>; })}{!timeline.length && <p className="muted">No activity yet.</p>}</div></section><ReplyComposer ticketId={selected.id} headers={apiHeaders} staff={!requesterAccess} onSent={() => selectTicket(selected)} /><section className="drawer-section metadata"><h3>Ticket details</h3><dl><div><dt>Requester</dt><dd>{selected.requester_name ?? "Unknown"}</dd></div><div><dt>Category</dt><dd>{selected.category_id ? `Category ${selected.category_id}` : "Uncategorized"}</dd></div><div><dt>Opened</dt><dd>{new Date(selected.opened_at).toLocaleString()}</dd></div><div><dt>Assignee</dt><dd>{selected.assignee_name || (selected.assignee_id ? `User #${selected.assignee_id}` : "Unassigned")}</dd></div>{!requesterAccess && <div><dt>Team</dt><dd>{selected.team_name || "Unassigned"}</dd></div>}</dl></section></TabPanel><TabPanel tabId="links" tab={drawerTab}><TicketLinksTab ticketId={selected.id} ticketTitle={selected.title} authorization={apiAuthorization} onRefreshTicket={() => selectTicket(selected)} showToast={showToast} /></TabPanel><TabPanel tabId="solutions" tab={drawerTab}><TicketSolutionsTab ticketId={selected.id} ticketTitle={selected.title} authorization={apiAuthorization} onRefreshTicket={() => selectTicket(selected)} showToast={showToast} /></TabPanel></div></aside>}
     <ToastRegion toast={toast} onDismiss={dismissToast} />
     {showCreate && (
       <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeCreate(); }}>

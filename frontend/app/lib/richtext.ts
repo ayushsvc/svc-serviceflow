@@ -59,3 +59,30 @@ export function sanitizedEditorHTML(value: string): string {
   parsed.body.childNodes.forEach((node) => copyNode(node, output));
   return output.innerHTML;
 }
+
+const ENTITY_MAP: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  "#39": "'",
+  apos: "'",
+  nbsp: " ",
+};
+
+/**
+ * Strip rich-text HTML markup and normalize whitespace for list/calendar plain-text snippets.
+ */
+export function htmlToPlainText(value: string): string {
+  if (!value) return "";
+  if (typeof DOMParser !== "undefined") {
+    const parsed = new DOMParser().parseFromString(value, "text/html");
+    return (parsed.body.textContent ?? "").replace(/\s+/g, " ").trim();
+  }
+  return value
+    .replace(/<\s*(br|\/p|\/div|\/li)\s*\/?>/gi, " ")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&(amp|lt|gt|quot|#39|apos|nbsp);/gi, (match, key: string) => ENTITY_MAP[key.toLowerCase()] ?? match)
+    .replace(/\s+/g, " ")
+    .trim();
+}

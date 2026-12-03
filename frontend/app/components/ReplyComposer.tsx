@@ -8,6 +8,7 @@ type ReplyComposerProps = {
   ticketId: number;
   headers: Record<string, string>;
   onSent: () => Promise<void> | void;
+  staff?: boolean;
 };
 
 const CANNED_RESPONSES = [
@@ -33,7 +34,7 @@ const CANNED_RESPONSES = [
   },
 ];
 
-export default function ReplyComposer({ ticketId, headers, onSent }: ReplyComposerProps) {
+export default function ReplyComposer({ ticketId, headers, onSent, staff = true }: ReplyComposerProps) {
   const [followup, setFollowup] = useState("");
   const [items, setItems] = useState<AttachmentItem[]>([]);
   const [existingCount, setExistingCount] = useState(0);
@@ -97,25 +98,27 @@ export default function ReplyComposer({ ticketId, headers, onSent }: ReplyCompos
 
   return (
     <form className="reply-box" onSubmit={send}>
-      <div className="reply-type" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span>Public reply</span>
-        <select
-          className="canned-select"
-          style={{ fontSize: "11px", padding: "4px 8px", borderRadius: "5px", border: "1px solid var(--input-border)", background: "var(--input-bg)", cursor: "pointer", color: "var(--input-text)" }}
-          value=""
-          onChange={(e) => {
-            applyCanned(e.target.value);
-            e.target.value = "";
-          }}
-          aria-label="Insert canned response macro"
-        >
-          {CANNED_RESPONSES.map((macro, idx) => (
-            <option key={idx} value={macro.text} disabled={idx === 0}>
-              {macro.label}
-            </option>
-          ))}
-        </select>
-      </div>
+      {staff && (
+        <div className="reply-type" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <span>Public reply</span>
+          <select
+            className="canned-select"
+            style={{ fontSize: "11px", padding: "4px 8px", borderRadius: "5px", border: "1px solid var(--input-border)", background: "var(--input-bg)", cursor: "pointer", color: "var(--input-text)" }}
+            value=""
+            onChange={(e) => {
+              applyCanned(e.target.value);
+              e.target.value = "";
+            }}
+            aria-label="Insert canned response macro"
+          >
+            {CANNED_RESPONSES.map((macro, idx) => (
+              <option key={idx} value={macro.text} disabled={idx === 0}>
+                {macro.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <textarea
         value={followup}
         onChange={(event) => setFollowup(event.target.value)}
@@ -125,7 +128,7 @@ export default function ReplyComposer({ ticketId, headers, onSent }: ReplyCompos
             event.currentTarget.form?.requestSubmit();
           }
         }}
-        placeholder="Write a reply to the requester… (Ctrl+Enter to send)"
+        placeholder={staff ? "Write a reply to the requester… (Ctrl+Enter to send)" : "Write a reply… (Ctrl+Enter to send)"}
       />
       <AttachmentDropzone
         items={items}
@@ -138,7 +141,7 @@ export default function ReplyComposer({ ticketId, headers, onSent }: ReplyCompos
       />
       {error && <p className="error" role="alert">{error}</p>}
       <div className="reply-actions">
-        <span>Visible to requester · <b>Ctrl+Enter</b> to send</span>
+        <span>{staff ? "Visible to requester" : "Visible to support team"} · <b>Ctrl+Enter</b> to send</span>
         <button className="primary-button" type="submit" disabled={sending}>{sending ? "Sending…" : "Send reply"}</button>
       </div>
     </form>
