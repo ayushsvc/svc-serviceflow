@@ -385,3 +385,18 @@ async def test_ticket_timeline_records_all_activities_with_actor_and_timestamps(
         assert item.get("created_at"), f"Missing created_at timestamp on timeline item: {item}"
         if item["kind"] == "activity":
             assert item.get("actor_name"), f"Missing actor_name on activity item: {item}"
+
+
+def test_build_celery_app_uses_dummy_for_memory_url_and_safely_noops() -> None:
+    from app.workers.celery_app import DummyCeleryApp, build_celery_app
+
+    app_mem = build_celery_app("memory://")
+    assert isinstance(app_mem, DummyCeleryApp)
+    assert app_mem.send_task("app.workers.tasks.send_ticket_notification", args=(1, "created")) is None
+
+    @app_mem.task
+    def _sample(x: int) -> int:
+        return x
+
+    assert _sample.delay(1) is None
+    assert _sample.apply_async(args=(1,)) is None

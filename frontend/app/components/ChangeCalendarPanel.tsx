@@ -204,7 +204,12 @@ export default function ChangeCalendarPanel({
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || "Failed to schedule change request.");
+        const detailMessage = Array.isArray(errData?.detail)
+          ? errData.detail.map((entry: { msg?: string }) => entry?.msg).filter(Boolean).join(" ")
+          : typeof errData?.detail === "string"
+            ? errData.detail
+            : "";
+        throw new Error(detailMessage || "Failed to schedule change request.");
       }
 
       setShowScheduleModal(false);
@@ -772,6 +777,9 @@ export default function ChangeCalendarPanel({
                     resize: "vertical",
                   }}
                 />
+                <small style={{ display: "block", marginTop: 4, fontSize: "11px", color: "var(--muted)" }}>
+                  Optional — leave blank to use the default change window note, or enter at least 10 characters.
+                </small>
               </div>
 
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>

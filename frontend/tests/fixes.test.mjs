@@ -204,3 +204,9 @@ test("17. Activity timeline displays actor names and full date-time stamps, and 
   assert.match(pageSrc, /item\.actor_name/, "Timeline entries should display actor_name");
   assert.match(bellSrc, /"created"|case "assigned"|case "activity"/, "NotificationBell must handle activity notification kinds");
 });
+
+test("18. ChangeCalendarPanel documents 10-char description minimum and handles array validation details", () => {
+  const calendarSrc = fs.readFileSync(path.join(appDir, "components/ChangeCalendarPanel.tsx"), "utf8");
+  assert.match(calendarSrc, /10 characters/i, "ChangeCalendarPanel must show 10-character minimum hint when scope is filled");
+  assert.match(calendarSrc, /Array\.isArray\(errData\??\.detail\)/, "ChangeCalendarPanel must cleanly format array 422 details");
+});
