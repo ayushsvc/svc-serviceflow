@@ -10,10 +10,10 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException, Query
-from sqlalchemy import String, func, or_, select
+from sqlalchemy import String, and_, func, or_, select
 from sqlalchemy.sql.elements import ColumnElement
 
-from app.models import AuditLog, Ticket, TicketFollowup, TicketWorkflow
+from app.models import AuditLog, Ticket, TicketFollowup, TicketTypeDefinition, TicketWorkflow
 from app.services.attachments import live_followup_filter
 
 # The single status mapping: (display label, stored value). Stored values never change.
@@ -41,7 +41,22 @@ PRIORITY_FILTER_KEYS = {label.lower(): values for label, values in PRIORITY_FILT
 
 MAX_FILTER_VALUES = 20
 MAX_ID = 2_147_483_647
-STAFF_ONLY_FILTERS = ("assignee_id", "requester_id", "ticket_type_id", "category_id", "updated_from", "updated_to")
+STAFF_ONLY_FILTERS = ("assignee_id", "requester_id", "ticket_type_id", "category_id", "updated_from", "updated_to", "exclude_type")
+ALLOWED_ITIL_TYPES = frozenset({"INCIDENT", "REQUEST", "PROBLEM", "CHANGE", "DEMAND", "PROJECT", "FILE_SHARE", "ADMIN_ACCESS", "VPN_ACCESS"})
+
+
+def parse_excluded_types(tokens: list[Any]) -> set[str]:
+    if not tokens or len(tokens) > MAX_FILTER_VALUES:
+        raise _invalid("Invalid exclude_type filter")
+    excluded: set[str] = set()
+    for token in tokens:
+        if not isinstance(token, str):
+            raise _invalid("Invalid exclude_type filter")
+        normalized = token.strip().upper()
+        if normalized not in ALLOWED_ITIL_TYPES:
+            raise _invalid("Invalid exclude_type filter")
+        excluded.add(normalized)
+    return excluded
 
 
 def status_label(status: str) -> str:
@@ -156,6 +171,7 @@ class TicketFilters:
     created_to: datetime | None = None
     updated_from: datetime | None = None
     updated_to: datetime | None = None
+    exclude_type: list[str] | None = None
 
     def with_basics(self, status: list[str] | None, priority: list[str] | None, search: str | None) -> "TicketFilters":
         return replace(self, status=status, priority=priority, search=search)
@@ -175,6 +191,7 @@ def extra_filters(
     created_to: datetime | None = Query(default=None),
     updated_from: datetime | None = Query(default=None),
     updated_to: datetime | None = Query(default=None),
+    exclude_type: list[str] | None = Query(default=None),
 ) -> TicketFilters:
     return TicketFilters(
         assignee_id=assignee_id,
@@ -185,6 +202,7 @@ def extra_filters(
         created_to=created_to,
         updated_from=updated_from,
         updated_to=updated_to,
+        exclude_type=exclude_type,
     )
 
 
@@ -200,10 +218,11 @@ def all_filters(
     created_to: datetime | None = Query(default=None),
     updated_from: datetime | None = Query(default=None),
     updated_to: datetime | None = Query(default=None),
+    exclude_type: list[str] | None = Query(default=None),
 ) -> TicketFilters:
     return TicketFilters(
         status, priority, search, assignee_id, requester_id, ticket_type_id, category_id,
-        created_from, created_to, updated_from, updated_to,
+        created_from, created_to, updated_from, updated_to, exclude_type,
     )
 
 
@@ -274,6 +293,13 @@ async def ticket_filter_conditions(db: Any, user: Any, filters: TicketFilters) -
             Ticket.title.ilike(pattern, escape="\\"),
             Ticket.description.ilike(pattern, escape="\\"),
             Ticket.id.cast(String).ilike(pattern, escape="\\"),
+        ))
+    if filters.exclude_type is not None:
+        excluded_types = sorted(parse_excluded_types(filters.exclude_type))
+        excluded_type_ids = select(TicketTypeDefinition.id).where(TicketTypeDefinition.itil_class.in_(excluded_types))
+        conditions.append(and_(
+            Ticket.type.not_in(excluded_types),
+            or_(Ticket.ticket_type_id.is_(None), Ticket.ticket_type_id.not_in(excluded_type_ids)),
         ))
     return conditions
 

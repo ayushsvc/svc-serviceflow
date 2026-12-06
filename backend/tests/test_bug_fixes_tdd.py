@@ -400,3 +400,97 @@ def test_build_celery_app_uses_dummy_for_memory_url_and_safely_noops() -> None:
 
     assert _sample.delay(1) is None
     assert _sample.apply_async(args=(1,)) is None
+
+
+@pytest.mark.asyncio
+async def test_exclude_type_filter_separates_change_rfcs_from_main_ticket_queues(tdd_http) -> None:
+    db = tdd_http["db"]
+    entity = tdd_http["entity"]
+    client = tdd_http["client"]
+    requester = tdd_http["requester"]
+
+    queue_profile = Profile(
+        name=f"TDD Queue Staff {uuid4().hex}",
+        interface="helpdesk",
+        rights={"ticket:view_all": True, "ticket:view_queue": True, "ticket:edit": True},
+    )
+    db.add(queue_profile)
+    await db.flush()
+    staff = User(
+        email=f"tdd-qstaff-{uuid4().hex}@example.test",
+        password_hash="test-only",
+        name="TDD Queue Staff",
+        profile=queue_profile,
+        entity=entity,
+    )
+    db.add(staff)
+    team = Group(name=f"Filter Team {uuid4().hex}", entity_id=entity.id)
+    db.add(team)
+    await db.flush()
+
+    incident_type = await db.scalar(
+        select(TicketTypeDefinition).where(
+            TicketTypeDefinition.itil_class == "INCIDENT",
+            TicketTypeDefinition.is_active.is_(True),
+        )
+    )
+    change_type = await db.scalar(
+        select(TicketTypeDefinition).where(
+            TicketTypeDefinition.itil_class == "CHANGE",
+            TicketTypeDefinition.is_active.is_(True),
+        )
+    )
+    assert incident_type is not None and change_type is not None
+
+    incident = Ticket(
+        title="Regular support incident",
+        description="VPN disconnects every morning",
+        type="INCIDENT",
+        entity_id=entity.id,
+        requester_id=requester.id,
+        assignee_id=staff.id,
+        status="ASSIGNED",
+        ticket_type_id=incident_type.id,
+    )
+    change = Ticket(
+        title="Production DB failover RFC",
+        description="Planned weekend change window",
+        type="CHANGE",
+        entity_id=entity.id,
+        requester_id=staff.id,
+        assignee_id=staff.id,
+        status="ASSIGNED",
+        ticket_type_id=change_type.id,
+    )
+    db.add_all([incident, change])
+    await db.flush()
+    db.add_all([
+        TicketActor(ticket_id=incident.id, actor_type="GROUP", actor_id=team.id, role="ASSIGNEE"),
+        TicketActor(ticket_id=change.id, actor_type="GROUP", actor_id=team.id, role="ASSIGNEE"),
+    ])
+    await db.flush()
+
+    tdd_http["state"]["user"] = staff
+    # Excluding CHANGE keeps the main Tickets table and counts free of RFCs
+    filtered_list = await client.get("/api/v1/tickets?exclude_type=CHANGE&page_size=100")
+    assert filtered_list.status_code == 200, filtered_list.text
+    filtered_ids = {row["id"] for row in filtered_list.json()["items"]}
+    assert incident.id in filtered_ids
+    assert change.id not in filtered_ids
+
+    filtered_counts = await client.get("/api/v1/tickets/queue-counts?exclude_type=CHANGE")
+    assert filtered_counts.status_code == 200, filtered_counts.text
+    assert filtered_counts.json()["all"] == 1
+
+    filtered_teams = await client.get("/api/v1/tickets/team-counts?exclude_type=CHANGE")
+    assert filtered_teams.status_code == 200, filtered_teams.text
+    assert sum(row["count"] for row in filtered_teams.json()) == 1
+
+    # Querying explicitly for Change ticket type (Change Calendar / Type filter) still returns the RFC
+    change_only = await client.get(f"/api/v1/tickets?ticket_type_id={change_type.id}&page_size=100")
+    assert change_only.status_code == 200, change_only.text
+    assert {row["id"] for row in change_only.json()["items"]} == {change.id}
+
+    # Invalid exclude_type values are rejected with 422
+    bad = await client.get("/api/v1/tickets?exclude_type=INVALID_CLASS")
+    assert bad.status_code == 422

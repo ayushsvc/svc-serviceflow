@@ -51,6 +51,7 @@ type Ticket = {
   id: number;
   title: string;
   description: string;
+  type?: string;
   status: string;
   status_label?: string | null;
   priority: number;
@@ -691,6 +692,7 @@ function TicketWorkspace({
     });
     const filterParams = new URLSearchParams();
     appendFilterParams(filterParams, activeFilters);
+    if (!requesterAccess && activeFilters.type.length === 0) filterParams.append("exclude_type", "CHANGE");
     if (query.trim()) filterParams.set("search", query.trim());
     filterParams.forEach((value, key) => params.append(key, value));
     if (tabsAccess && queueFilter !== "all") params.set("queue", queueFilter);
@@ -1088,6 +1090,7 @@ function TicketWorkspace({
       setNewTitle(""); setNewDescription(""); setCustomFields(defaultFields); setSubmitAnother(false);
     } else setShowCreate(false);
     await loadTickets();
+    if (ticket.type === "CHANGE" && !requesterAccess) setActiveNav("Change Calendar");
     await selectTicket(ticket);
   }
 
@@ -1181,7 +1184,7 @@ function TicketWorkspace({
               <Icon name="clock" />
               <span>SLA Studio</span>
             </button>
-          )}<button type="button" className="theme-toggle-btn" title={`Switch to ${resolvedTheme === "dark" ? "light" : "dark"} mode`} aria-label="Toggle theme" onClick={onToggleTheme}><Icon name={resolvedTheme === "dark" ? "sun" : "moon"} /></button><NotificationBell authorization={apiAuthorization} userId={currentUser?.id} fetchFn={authFetch} onOpenTicket={(id) => { setActiveNav("Tickets"); void authFetch(`/api/v1/tickets/${id}`).then(async (response) => { if (response.ok) await selectTicket((await response.json()) as Ticket); else showToast("error", "That ticket is no longer available to you."); }); }} /><ProfileMenu user={currentUser} authorization={apiAuthorization} onSignOut={onSignOut} /></div></header>
+          )}<button type="button" className="theme-toggle-btn" title={`Switch to ${resolvedTheme === "dark" ? "light" : "dark"} mode`} aria-label="Toggle theme" onClick={onToggleTheme}><Icon name={resolvedTheme === "dark" ? "sun" : "moon"} /></button><NotificationBell authorization={apiAuthorization} userId={currentUser?.id} fetchFn={authFetch} onOpenTicket={(id) => { void authFetch(`/api/v1/tickets/${id}`).then(async (response) => { if (response.ok) { const loaded = (await response.json()) as Ticket; setActiveNav(loaded.type === "CHANGE" && !requesterAccess ? "Change Calendar" : "Tickets"); await selectTicket(loaded); } else showToast("error", "That ticket is no longer available to you."); }); }} /><ProfileMenu user={currentUser} authorization={apiAuthorization} onSignOut={onSignOut} /></div></header>
       <div className="page-content">
         {activeNav === "Settings" ? <SettingsPanel currentUser={currentUser} adminToken={token} themeMode={themeMode} onThemeChange={onThemeChange} /> : activeNav === "Workflows" ? <WorkflowPanel token={token} /> : activeNav === "Approvals" ? <ApprovalsPanel token={token} currentUser={currentUser} /> : !requesterAccess && activeNav === "Change Calendar" ? <ChangeCalendarPanel tickets={tickets} onSelectTicket={selectTicket} authFetch={authFetch} onRefreshTickets={loadTickets} teams={groups} agents={agents} changeTypeId={ticketTypes.find((item) => item.itil_class === "CHANGE")?.id ?? 4} /> : activeNav === "Overview" ? <OverviewPanel tickets={tickets} openCount={openCount} resolvedCount={resolvedCount} highPriorityCount={highPriorityCount} analytics={analytics} onRefresh={loadAnalytics} /> : activeNav === "People" ? <PeoplePanel currentUser={currentUser} requesters={requesters} agents={agents} view={peopleView} token={token} /> : activeNav === "Reports" ? <ReportsPanel tickets={tickets} priorityOptions={priorityOptions} requester={requesterAccess} analytics={analytics} onRefresh={loadAnalytics} /> : <>
         <div className="page-heading"><div><p className="kicker">Service Operations</p><h1>{activeNav === "Tickets" ? "Tickets" : activeNav}</h1><p className="subheading">{currentUser?.profile.interface === "self_service" ? "Report an incident or request a service, then track your tickets here." : queueAccess ? "Tickets assigned to you, your teams, or awaiting a technician." : "Manage, prioritize, and resolve requests across your organization."}</p></div><button className="primary-button" onClick={() => setShowCreate(true)}><span>+</span> Create ticket</button></div>

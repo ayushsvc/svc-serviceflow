@@ -210,3 +210,17 @@ test("18. ChangeCalendarPanel documents 10-char description minimum and handles 
   assert.match(calendarSrc, /10 characters/i, "ChangeCalendarPanel must show 10-character minimum hint when scope is filled");
   assert.match(calendarSrc, /Array\.isArray\(errData\??\.detail\)/, "ChangeCalendarPanel must cleanly format array 422 details");
 });
+
+test("19. Main Tickets view excludes CHANGE RFCs by default unless explicitly filtered by type", () => {
+  const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
+  assert.match(
+    pageSrc,
+    /!requesterAccess && activeFilters\.type\.length === 0[\s\S]*filterParams\.append\("exclude_type",\s*"CHANGE"\)/,
+    "loadTickets must pass exclude_type=CHANGE when no Type filter is active",
+  );
+  assert.match(
+    pageSrc,
+    /loaded\.type === "CHANGE" && !requesterAccess \? "Change Calendar" : "Tickets"/,
+    "Opening a CHANGE ticket notification should route staff to Change Calendar",
+  );
+});
