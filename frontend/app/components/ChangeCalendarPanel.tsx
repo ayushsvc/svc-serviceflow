@@ -1,7 +1,16 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { htmlToPlainText } from "../lib/richtext";
+import { useEffect, useMemo, useRef, useState } from "react";
+import RichTextEditor from "./RichTextEditor";
+import { MAX_FILES_PER_TICKET } from "../lib/attachments";
+import {
+  PendingInlineImageMap,
+  countBlobImages,
+  resolveInlineImagesInHtml,
+  revokePendingInlineBlobs,
+  stripBlobImages,
+} from "../lib/inlineImages";
+import { htmlToPlainText, sanitizedEditorHTML } from "../lib/richtext";
 
 export type CalendarTicket = {
   id: number;
@@ -22,6 +31,7 @@ type Props = {
   tickets: CalendarTicket[];
   onSelectTicket: (ticket: CalendarTicket) => void | Promise<void>;
   authFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  headers?: Record<string, string>;
   onRefreshTickets?: () => Promise<void>;
   teams?: Array<{ id: number; name: string }>;
   agents?: Array<{ id: number; name: string; email?: string }>;
@@ -52,6 +62,7 @@ export default function ChangeCalendarPanel({
   tickets,
   onSelectTicket,
   authFetch,
+  headers = {},
   onRefreshTickets,
   teams = [],
   agents = [],
@@ -74,6 +85,17 @@ export default function ChangeCalendarPanel({
   const [scheduleEndTime, setScheduleEndTime] = useState("06:00");
   const [scheduleSubmitting, setScheduleSubmitting] = useState(false);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const scheduleInlineImagesRef = useRef<PendingInlineImageMap>(new Map());
+  const scheduleUploadedCacheRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    const inlineMap = scheduleInlineImagesRef.current;
+    const uploadedCache = scheduleUploadedCacheRef.current;
+    return () => {
+      revokePendingInlineBlobs(inlineMap);
+      uploadedCache.clear();
+    };
+  }, []);
 
   const year = currentDate.getFullYear();
   const month = currentDate.getMonth();
@@ -182,13 +204,35 @@ export default function ChangeCalendarPanel({
     try {
       const startIso = `${scheduleDate}T${scheduleStartTime}:00`;
       const endIso = `${scheduleDate}T${scheduleEndTime}:00`;
+      const defaultDescription = `Scheduled change window from ${scheduleStartTime} to ${scheduleEndTime}.`;
+      const cleanInitial = sanitizedEditorHTML(scheduleDescription);
+      const plainLen = htmlToPlainText(cleanInitial).length;
+      const inlineCount = countBlobImages(scheduleDescription, scheduleInlineImagesRef.current);
+
+      if (inlineCount > MAX_FILES_PER_TICKET) {
+        setScheduleError(`At most ${MAX_FILES_PER_TICKET} inline images are allowed per ticket.`);
+        setScheduleSubmitting(false);
+        return;
+      }
+      if (plainLen > 0 && plainLen < 10) {
+        setScheduleError("Description must contain at least 10 characters of text.");
+        setScheduleSubmitting(false);
+        return;
+      }
+      if (plainLen === 0 && inlineCount > 0) {
+        setScheduleError("Please add at least 10 characters of text alongside inline images.");
+        setScheduleSubmitting(false);
+        return;
+      }
+
+      const initialDescription = plainLen > 0 ? stripBlobImages(cleanInitial) : defaultDescription;
 
       const res = await authFetch("/api/v1/tickets", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: scheduleTitle.trim(),
-          description: scheduleDescription.trim() || `Scheduled change window from ${scheduleStartTime} to ${scheduleEndTime}.`,
+          description: initialDescription,
           type: "CHANGE",
           ticket_type_id: changeTypeId,
           urgency: schedulePriority,
@@ -212,6 +256,27 @@ export default function ChangeCalendarPanel({
         throw new Error(detailMessage || "Failed to schedule change request.");
       }
 
+      const created = (await res.json()) as { id: number };
+      if (inlineCount > 0) {
+        const resolvedDescription = await resolveInlineImagesInHtml(
+          scheduleDescription,
+          created.id,
+          headers,
+          scheduleInlineImagesRef.current,
+          scheduleUploadedCacheRef.current,
+        );
+        const descRes = await authFetch(`/api/v1/tickets/${created.id}/initial-description`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ description: resolvedDescription }),
+        });
+        if (!descRes.ok) {
+          throw new Error(`RFC #${created.id} was created, but inline images could not be saved to its description.`);
+        }
+      }
+
+      revokePendingInlineBlobs(scheduleInlineImagesRef.current);
+      scheduleUploadedCacheRef.current.clear();
       setShowScheduleModal(false);
       setScheduleTitle("");
       setScheduleDescription("");
@@ -761,21 +826,17 @@ export default function ChangeCalendarPanel({
                 <label style={{ display: "block", fontSize: "11px", fontWeight: 600, marginBottom: 6, color: "var(--text-label)" }}>
                   Change Scope &amp; Rollback Plan
                 </label>
-                <textarea
-                  rows={4}
-                  placeholder="Detail the scope of change, execution steps, and backout / rollback procedures if validation fails..."
+                <RichTextEditor
                   value={scheduleDescription}
-                  onChange={(e) => setScheduleDescription(e.target.value)}
-                  style={{
-                    width: "100%",
-                    padding: "10px 12px",
-                    borderRadius: 6,
-                    border: "1px solid var(--input-border)",
-                    backgroundColor: "var(--input-bg)",
-                    color: "var(--input-text)",
-                    fontSize: "12px",
-                    resize: "vertical",
-                  }}
+                  onChange={setScheduleDescription}
+                  placeholder="Detail the scope of change, execution steps, and backout / rollback procedures if validation fails..."
+                  ariaLabel="Change Scope and Rollback Plan"
+                  showMacros={false}
+                  showQuickInsert
+                  disabled={scheduleSubmitting}
+                  inlineImagesRef={scheduleInlineImagesRef}
+                  onInlineError={(msg) => setScheduleError(msg || null)}
+                  fullscreenAriaLabel="Expanded change scope and rollback plan editor"
                 />
                 <small style={{ display: "block", marginTop: 4, fontSize: "11px", color: "var(--muted)" }}>
                   Optional — leave blank to use the default change window note, or enter at least 10 characters.
@@ -786,7 +847,11 @@ export default function ChangeCalendarPanel({
                 <button
                   type="button"
                   className="secondary-button"
-                  onClick={() => setShowScheduleModal(false)}
+                  onClick={() => {
+                    revokePendingInlineBlobs(scheduleInlineImagesRef.current);
+                    scheduleUploadedCacheRef.current.clear();
+                    setShowScheduleModal(false);
+                  }}
                   disabled={scheduleSubmitting}
                 >
                   Cancel

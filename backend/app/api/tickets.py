@@ -8,13 +8,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.elements import ColumnElement
 from app.deps import CurrentUser, DbSession, require_admin, require_helpdesk
 from app.models import AuditLog, BusinessRule, Category, Entity, Group, GroupMember, ListProfile, PriorityMatrix, Profile, SLA, Ticket, TicketActor, TicketDocument, TicketFollowup, TicketLink, TicketSolution, TicketTask, TicketTypeDefinition, TicketWorkflow, User, WorkflowApproval
-from app.schemas_tickets import ActorCreate, ActorRead, AssignableUserRead, CascadeResolvePayload, CascadeResolveResult, CategoryCreate, CategoryRead, FollowupCreate, FollowupRead, GroupRead, KedbEntry, LinkCreate, LinkRead, ListProfileCreate, ListProfileRead, ListProfileUpdate, RequesterRead, SolutionCreate, SolutionRead, TaskCreate, TaskRead, TicketAssignRequest, TicketAssignResult, TicketBulkResult, TicketBulkUpdate, TicketCreate, TicketListResponse, TicketRead, TicketUpdate
+from app.schemas_tickets import ActorCreate, ActorRead, AssignableUserRead, CascadeResolvePayload, CascadeResolveResult, CategoryCreate, CategoryRead, FollowupCreate, FollowupRead, GroupRead, KedbEntry, LinkCreate, LinkRead, ListProfileCreate, ListProfileRead, ListProfileUpdate, RequesterRead, SolutionCreate, SolutionRead, TaskCreate, TaskRead, TicketAssignRequest, TicketAssignResult, TicketBulkResult, TicketBulkUpdate, TicketCreate, TicketInitialDescriptionUpdate, TicketListResponse, TicketRead, TicketUpdate
 from app.services.automation import conditions_match
 from app.services.tickets import calculate_priority, priority_label, priority_options, priority_urgency_impact, requester_priority_value, transition_status
 from app.workers.tasks import send_associated_notifications, send_ticket_notification
 from app.services.activity import collect_diff_lookup_ids, format_audit_event, ticket_audit_filter
 from app.services.audit import record_audit
-from app.services.field_engine import REQUESTER_FORM_FIELDS, field_role_for_user, store_field_values, validate_custom_fields
+from app.services.field_engine import REQUESTER_FORM_FIELDS, field_role_for_user, get_type_fields, store_field_values, validate_custom_fields
 from app.services.content import is_polite_acknowledgment, rich_text_to_plain, sanitize_rich_text, sanitize_ticket_description
 from app.services.attachments import can_see_private_items, live_followup_filter, visible_document_filter
 from app.services.bulk_tickets import apply_ticket_update, bulk_update_tickets as run_bulk_ticket_update, dispatch_ticket_update_effects
@@ -1136,6 +1136,71 @@ async def claim_ticket(ticket_id: int, user: CurrentUser, db: DbSession) -> Tick
     return ticket_response_data(ticket, user, await evaluate_ticket_live(ticket, db))
 
 
+@router.post("/tickets/{ticket_id}/initial-description", response_model=TicketRead)
+async def update_initial_ticket_description(
+    ticket_id: int,
+    payload: TicketInitialDescriptionUpdate,
+    user: CurrentUser,
+    db: DbSession,
+) -> dict[str, Any]:
+    """Finalize rich-text description and richtext fields right after ticket creation once inline images are uploaded."""
+    ticket = await scoped_ticket(ticket_id, user, db)
+    if not can_update_tickets(user) and ticket.requester_id != user.id:
+        raise HTTPException(status_code=403, detail="Ticket description update permission required")
+    if not can_update_tickets(user):
+        if ticket.solved_at is not None or ticket.closed_at is not None or ticket.status not in {"NEW", "ASSIGNED"}:
+            raise HTTPException(status_code=409, detail="Initial description can no longer be modified for this ticket")
+        followup_count = await db.scalar(
+            select(func.count(TicketFollowup.id)).where(
+                TicketFollowup.ticket_id == ticket.id,
+                live_followup_filter(),
+            )
+        )
+        if followup_count:
+            raise HTTPException(status_code=409, detail="Initial description can only be finalized before replies are added")
+    try:
+        clean_description = sanitize_ticket_description(payload.description)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    merged_fields = dict(ticket.custom_fields or {})
+    merged_fields["details"] = clean_description
+    if payload.custom_fields:
+        role = field_role_for_user(user)
+        if ticket.ticket_type_id is not None:
+            _, type_fields = await get_type_fields(db, ticket.ticket_type_id, user.entity_id)
+            allowed_rich = {
+                definition.key
+                for definition, mapping in type_fields
+                if definition.type == "richtext"
+                and role in mapping.editable_by_roles
+                and (role != "Requester" or (mapping.show_on_portal and definition.key in REQUESTER_FORM_FIELDS))
+            }
+        else:
+            allowed_rich = set()
+        for key, raw_val in payload.custom_fields.items():
+            if key == "details":
+                continue
+            if key not in allowed_rich:
+                raise HTTPException(status_code=422, detail=f"Field '{key}' cannot be updated via initial description")
+            merged_fields[key] = sanitize_rich_text(raw_val)
+
+    ticket.description = clean_description
+    ticket.custom_fields = merged_fields
+    await store_field_values(db, ticket, merged_fields)
+    await record_audit(
+        db,
+        entity="ticket",
+        entity_id=ticket.id,
+        action="initial_description_updated",
+        actor_id=user.id,
+        diff={"description_updated": True},
+    )
+    await db.commit()
+    await db.refresh(ticket)
+    return ticket_response_data(ticket, user, await evaluate_ticket_live(ticket, db))
+
+
 @router.post("/tickets/{ticket_id}/assign", response_model=TicketAssignResult)
 async def assign_ticket(
     ticket_id: int,
@@ -1193,6 +1258,71 @@ async def update_ticket(ticket_id: int, payload: TicketUpdate, user: CurrentUser
     await db.commit()
     await db.refresh(ticket)
     dispatch_ticket_update_effects(ticket.id, effects)
+    return ticket_response_data(ticket, user, await evaluate_ticket_live(ticket, db))
+
+
+@router.post("/tickets/{ticket_id}/initial-description", response_model=TicketRead)
+async def update_initial_ticket_description(
+    ticket_id: int,
+    payload: TicketInitialDescriptionUpdate,
+    user: CurrentUser,
+    db: DbSession,
+) -> dict[str, Any]:
+    """Finalize rich-text description and richtext fields right after ticket creation once inline images are uploaded."""
+    ticket = await scoped_ticket(ticket_id, user, db)
+    if not can_update_tickets(user) and ticket.requester_id != user.id:
+        raise HTTPException(status_code=403, detail="Ticket description update permission required")
+    if not can_update_tickets(user):
+        if ticket.solved_at is not None or ticket.closed_at is not None or ticket.status not in {"NEW", "ASSIGNED"}:
+            raise HTTPException(status_code=409, detail="Initial description can no longer be modified for this ticket")
+        followup_count = await db.scalar(
+            select(func.count(TicketFollowup.id)).where(
+                TicketFollowup.ticket_id == ticket.id,
+                live_followup_filter(),
+            )
+        )
+        if followup_count:
+            raise HTTPException(status_code=409, detail="Initial description can only be finalized before replies are added")
+    try:
+        clean_description = sanitize_ticket_description(payload.description)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    merged_fields = dict(ticket.custom_fields or {})
+    merged_fields["details"] = clean_description
+    if payload.custom_fields:
+        role = field_role_for_user(user)
+        if ticket.ticket_type_id is not None:
+            _, type_fields = await get_type_fields(db, ticket.ticket_type_id, user.entity_id)
+            allowed_rich = {
+                definition.key
+                for definition, mapping in type_fields
+                if definition.type == "richtext"
+                and role in mapping.editable_by_roles
+                and (role != "Requester" or (mapping.show_on_portal and definition.key in REQUESTER_FORM_FIELDS))
+            }
+        else:
+            allowed_rich = set()
+        for key, raw_val in payload.custom_fields.items():
+            if key == "details":
+                continue
+            if key not in allowed_rich:
+                raise HTTPException(status_code=422, detail=f"Field '{key}' cannot be updated via initial description")
+            merged_fields[key] = sanitize_rich_text(raw_val)
+
+    ticket.description = clean_description
+    ticket.custom_fields = merged_fields
+    await store_field_values(db, ticket, merged_fields)
+    await record_audit(
+        db,
+        entity="ticket",
+        entity_id=ticket.id,
+        action="initial_description_updated",
+        actor_id=user.id,
+        diff={"description_updated": True},
+    )
+    await db.commit()
+    await db.refresh(ticket)
     return ticket_response_data(ticket, user, await evaluate_ticket_live(ticket, db))
 
 

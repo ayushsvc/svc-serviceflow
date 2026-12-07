@@ -96,10 +96,12 @@ export default function TicketDetailsTab({ ticket, authorization, staff, categor
   const typeName = ticketTypes.find((item) => item.id === typeId)?.name ?? EMPTY;
   const priorityText = `${ticket.priority_label ?? `Priority ${ticket.priority}`}${staff ? ` (${ticket.priority})` : ""}`;
 
+  const authHeaders = authorization ? { Authorization: authorization } : undefined;
+
   function resolve(field: FormField): ReactNode {
     switch (field.key) {
       case "summary": return ticket.title;
-      case "details": return <SafeHtml className="ticket-description" html={ticket.description} />;
+      case "details": return <SafeHtml className="ticket-description" html={ticket.description} headers={authHeaders} />;
       case "user": return ticket.requester_name ?? EMPTY;
       case "organisation": return entityName || EMPTY;
       case "category": return categories.find((item) => item.id === ticket.category_id)?.name ?? (ticket.category_id ? `Category ${ticket.category_id}` : "Uncategorized");
@@ -114,6 +116,9 @@ export default function TicketDetailsTab({ ticket, authorization, staff, categor
       default: {
         const value = custom[field.key];
         if (value === undefined || value === null || value === "") return EMPTY;
+        if (field.type === "richtext" && typeof value === "string") {
+          return <SafeHtml className="ticket-description" html={value} headers={authHeaders} />;
+        }
         if (field.type === "datetime" && typeof value === "string") return when(value);
         if (Array.isArray(value)) return value.length ? value.join(", ") : EMPTY;
         if (typeof value === "boolean") return value ? "Yes" : "No";

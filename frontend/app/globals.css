@@ -2217,8 +2217,58 @@ tbody tr:last-child td { border-bottom: 0; }
   color: var(--muted);
   content: "Describe the issue or service you need.";
 }
-.ticket-description { overflow-wrap: anywhere; line-height: 1.5; color: var(--ink); }
-.ticket-description img { max-width: 100%; height: auto; }
+.ticket-description { overflow-wrap: anywhere; line-height: 1.55; color: var(--ink); font-size: 13px; }
+.ticket-description img { max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; display: block; margin: 8px 0; }
+.ticket-description h1 { font-size: 18px; margin: 10px 0 6px; color: var(--ink); }
+.ticket-description h2 { font-size: 15px; margin: 8px 0 6px; color: var(--ink); }
+.ticket-description h3 { font-size: 13px; margin: 8px 0 4px; color: var(--ink); }
+.ticket-description blockquote {
+  border-left: 3px solid var(--accent);
+  color: var(--muted);
+  margin: 8px 0;
+  padding: 4px 12px;
+  background: var(--surface-subtle);
+  border-radius: 0 6px 6px 0;
+}
+.ticket-description pre {
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+  overflow-x: auto;
+  padding: 8px 10px;
+  margin: 8px 0;
+}
+.ticket-description code {
+  background: var(--surface-subtle);
+  border-radius: 4px;
+  font-size: 12px;
+  padding: 1px 4px;
+}
+.ticket-description pre code { background: transparent; padding: 0; }
+.ticket-description hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+.ticket-description a { color: var(--accent); text-decoration: underline; }
+.ticket-description table {
+  border-collapse: collapse;
+  margin: 8px 0;
+  min-width: 0;
+  width: 100%;
+  font-size: 12px;
+}
+.ticket-description th, .ticket-description td {
+  border: 1px solid var(--line);
+  padding: 6px 8px;
+  vertical-align: top;
+}
+.ticket-description th {
+  background: var(--surface-subtle);
+  font-weight: 600;
+  color: var(--ink);
+}
+.create-richtext-field { margin: 18px 0; }
+.create-modal .create-richtext-field .rich-composer { margin: 0; }
+.create-modal .create-richtext-field .rich-editor-surface { min-height: 150px; max-height: 300px; }
+.create-modal .rich-popover input { padding: 7px 10px; font-size: 12px; }
 .assign-primary { margin-left: auto; }
 .attachment-row {
   display: flex;

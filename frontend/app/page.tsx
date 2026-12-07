@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import FilterBar from "./components/FilterBar";
 import {
   FilterOptions, QueueName, TicketFilters, appendFilterParams, emptyFilters, filtersEqual, filtersFromProfile, filtersToProfile,
@@ -8,6 +8,7 @@ import {
 } from "./lib/ticketFilters";
 import AssignPicker from "./components/AssignPicker";
 import RequesterTicketForm from "./components/RequesterTicketForm";
+import RichTextEditor from "./components/RichTextEditor";
 import AttachmentDropzone from "./components/AttachmentDropzone";
 import ReplyComposer from "./components/ReplyComposer";
 import { SafeHtml } from "./components/SafeHtml";
@@ -27,8 +28,15 @@ import { ToastRegion, useToast } from "./components/Toast";
 import NotificationBell from "./components/NotificationBell";
 import InvitationAccept from "./components/InvitationAccept";
 import UserManagementPanel from "./components/UserManagementPanel";
-import { AttachmentItem, revokePreview, unsentCount, uploadItems } from "./lib/attachments";
-import { htmlToPlainText } from "./lib/richtext";
+import { AttachmentItem, MAX_FILES_PER_TICKET, revokePreview, unsentCount, uploadItems } from "./lib/attachments";
+import {
+  PendingInlineImageMap,
+  countBlobImages,
+  resolveInlineImagesInHtml,
+  revokePendingInlineBlobs,
+  stripBlobImages,
+} from "./lib/inlineImages";
+import { htmlToPlainText, sanitizedEditorHTML } from "./lib/richtext";
 import { formatTicketTypeLabel } from "./lib/ticketTypes";
 
 type TokenPair = { access_token: string; refresh_token: string };
@@ -370,7 +378,23 @@ export default function Home() {
   );
 }
 
-function DynamicFields({ schema, values, onChange, portal }: { schema: FormSchema; values: Record<string, unknown>; onChange: (key: string, value: unknown) => void; portal: boolean }) {
+function DynamicFields({
+  schema,
+  values,
+  onChange,
+  portal,
+  inlineImagesRef,
+  disabled = false,
+  onInlineError,
+}: {
+  schema: FormSchema;
+  values: Record<string, unknown>;
+  onChange: (key: string, value: unknown) => void;
+  portal: boolean;
+  inlineImagesRef?: MutableRefObject<PendingInlineImageMap>;
+  disabled?: boolean;
+  onInlineError?: (message: string) => void;
+}) {
   const allFields = Object.values(schema.pages).flat();
   const visible = (field: FormField) => {
     const condition = field.show_condition;
@@ -385,7 +409,27 @@ function DynamicFields({ schema, values, onChange, portal }: { schema: FormSchem
     const value = values[field.key] ?? "";
     const choices = Array.isArray(field.options.choices) ? field.options.choices as string[] : [];
     const common = { required: field.required, value: Array.isArray(value) ? value.join(", ") : String(value), onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => onChange(field.key, field.type === "number" ? Number(event.target.value) : event.target.value) };
-    if (field.type === "textarea" || field.type === "richtext") return <label key={field.key}>{field.label}<textarea {...common} /></label>;
+    if (field.type === "richtext") {
+      return (
+        <div className="requester-field-block create-richtext-field details-wide" key={field.key}>
+          <span className="requester-field-label">{field.label}{field.required ? " *" : ""}</span>
+          <RichTextEditor
+            value={String(value)}
+            required={field.required}
+            ariaLabel={field.label}
+            placeholder={`Enter ${field.label.toLowerCase()}…`}
+            showMacros={false}
+            showQuickInsert
+            disabled={disabled}
+            inlineImagesRef={inlineImagesRef}
+            onInlineError={onInlineError}
+            fullscreenAriaLabel={`Expanded ${field.label.toLowerCase()} editor`}
+            onChange={(next) => onChange(field.key, next)}
+          />
+        </div>
+      );
+    }
+    if (field.type === "textarea") return <label key={field.key}>{field.label}<textarea {...common} /></label>;
     if (field.type === "select") return <label key={field.key}>{field.label}<select {...common}><option value="">Select {field.label.toLowerCase()}</option>{choices.map((choice) => <option key={choice} value={choice}>{choice}</option>)}</select></label>;
     if (field.type === "checkbox") return <label className="checkbox" key={field.key}><input type="checkbox" checked={Boolean(value)} onChange={(event) => onChange(field.key, event.target.checked)} /> {field.label}</label>;
     return <label key={field.key}>{field.label}<input type={field.type === "number" ? "number" : field.type === "date" ? "date" : field.type === "datetime" ? "datetime-local" : "text"} {...common} /></label>;
@@ -455,6 +499,9 @@ function TicketWorkspace({
   const [attachmentItems, setAttachmentItems] = useState<AttachmentItem[]>([]);
   const [createdTicket, setCreatedTicket] = useState<Ticket | null>(null);
   const [createError, setCreateError] = useState("");
+  const [createSubmitting, setCreateSubmitting] = useState(false);
+  const createInlineImagesRef = useRef<PendingInlineImageMap>(new Map());
+  const createUploadedInlineCacheRef = useRef<Map<string, string>>(new Map());
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [slaStudioOpen, setSlaStudioOpen] = useState(false);
   const [quickBreachTarget, setQuickBreachTarget] = useState<{ ticketId: number; status: string } | null>(null);
@@ -1021,30 +1068,91 @@ function TicketWorkspace({
       }
     }
   }, [showCreate, draftKey]);
+  function collectCreateRichtextFields(): Record<string, string> {
+    const out: Record<string, string> = {};
+    const fields = Object.values(formSchema?.pages ?? {}).flat();
+    for (const field of fields) {
+      if (field.type === "richtext" && field.key !== "details" && typeof customFields[field.key] === "string") {
+        out[field.key] = String(customFields[field.key]);
+      }
+    }
+    return out;
+  }
+
+  function countCreateInlineImages(): number {
+    const rawDesc = requesterAccess ? String(customFields.details ?? "") : newDescription;
+    let total = countBlobImages(rawDesc, createInlineImagesRef.current);
+    for (const val of Object.values(collectCreateRichtextFields())) {
+      total += countBlobImages(val, createInlineImagesRef.current);
+    }
+    return total;
+  }
+
+  const createInlineImageCount = countCreateInlineImages();
+
   function saveDraft() {
     if (!draftKey) return;
-    window.localStorage.setItem(draftKey, JSON.stringify({ savedAt: Date.now(), title: newTitle, description: newDescription, type: ticketType, fields: customFields }));
+    const cleanFields = { ...customFields };
+    for (const [k, v] of Object.entries(cleanFields)) {
+      if (typeof v === "string" && v.includes("blob:")) {
+        cleanFields[k] = stripBlobImages(v);
+      }
+    }
+    window.localStorage.setItem(draftKey, JSON.stringify({
+      savedAt: Date.now(),
+      title: newTitle,
+      description: stripBlobImages(sanitizedEditorHTML(newDescription)),
+      type: ticketType,
+      fields: cleanFields,
+    }));
     setDraftSaved(true);
     setCreateError("Draft saved on this device.");
   }
   async function createTicket(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (createSubmitting) return;
     setCreateError("");
+    const rawDescription = requesterAccess ? String(customFields.details ?? "") : newDescription;
+    const rawExtraRichtext = collectCreateRichtextFields();
     if (createdTicket) {
-      await completeUploads(createdTicket);
+      setCreateSubmitting(true);
+      try {
+        await completeUploads(createdTicket, rawDescription, rawExtraRichtext);
+      } finally {
+        setCreateSubmitting(false);
+      }
       return;
     }
     if (attachmentItems.some((item) => item.status === "error")) {
       setCreateError("Remove the attachments that failed validation (for example files over 10 MB) before submitting.");
       return;
     }
+    const inlineCount = countCreateInlineImages();
+    const validAttachmentCount = attachmentItems.filter((item) => item.status !== "done").length;
+    if (inlineCount + validAttachmentCount > MAX_FILES_PER_TICKET) {
+      setCreateError(`A ticket can have at most ${MAX_FILES_PER_TICKET} attachments and inline images combined. Remove one before submitting.`);
+      return;
+    }
     if (requesterAccess && !customFields.priority) {
       setCreateError("Please select a priority before submitting.");
       return;
     }
-    const title = requesterAccess ? String(customFields.summary ?? "") : newTitle;
-    const description = requesterAccess ? String(customFields.details ?? "") : newDescription;
-    const ticketFields = { ...customFields };
+    const title = (requesterAccess ? String(customFields.summary ?? "") : newTitle).trim();
+    if (title.length < 5) {
+      setCreateError("Summary must be at least 5 characters.");
+      return;
+    }
+    const cleanDescriptionHtml = sanitizedEditorHTML(rawDescription);
+    if (htmlToPlainText(cleanDescriptionHtml).length < 10) {
+      setCreateError("Description must contain at least 10 characters of text.");
+      return;
+    }
+
+    const descriptionForCreate = stripBlobImages(cleanDescriptionHtml);
+    const ticketFields: Record<string, unknown> = { ...customFields };
+    for (const [k, v] of Object.entries(rawExtraRichtext)) {
+      ticketFields[k] = stripBlobImages(sanitizedEditorHTML(v));
+    }
     if (requesterAccess) {
       delete ticketFields.attachments;
       delete ticketFields.priority;
@@ -1053,50 +1161,101 @@ function TicketWorkspace({
       delete ticketFields.user;
       delete ticketFields.organisation;
     }
-    const response = await authFetch("/api/v1/tickets", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title,
-        description,
-        type: ticketTypes.find((item) => String(item.id) === ticketType)?.itil_class ?? "INCIDENT",
-        ticket_type_id: Number(ticketType),
-        ...(requesterAccess
-          ? { priority: customFields.priority }
-          : { urgency: Number(urgency), impact: Number(impact) }),
-        ...(requesterAccess ? {} : { category_id: categoryId ? Number(categoryId) : null }),
-        ...(!requesterAccess && selectedRequesterId ? { requester_id: selectedRequesterId } : {}),
-        ...(!requesterAccess && assigneeId ? { assignee_id: Number(assigneeId) } : {}),
-        custom_fields: {
-          ...ticketFields,
-          summary: title,
-          details: description,
-          ...(!requesterAccess ? {
-            user: selectedRequesterId ?? currentUser?.id,
-            category: categoryId ? Number(categoryId) : undefined,
-            urgency: Number(urgency),
-            impact: Number(impact),
-            agent: assigneeId ? Number(assigneeId) : undefined,
-          } : {}),
-        },
-      }),
-    });
-    if (!response.ok) {
-      const err = await response.json().catch(() => null);
-      const detail = err && typeof err.detail === "string" ? err.detail : (Array.isArray(err?.detail) ? err.detail.map((d: { msg?: string }) => d.msg).join(", ") : "");
-      setCreateError(detail || "Unable to submit ticket. Please check required fields and try again.");
-      return;
+    setCreateSubmitting(true);
+    try {
+      const response = await authFetch("/api/v1/tickets", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title,
+          description: descriptionForCreate,
+          type: ticketTypes.find((item) => String(item.id) === ticketType)?.itil_class ?? "INCIDENT",
+          ticket_type_id: Number(ticketType),
+          ...(requesterAccess
+            ? { priority: customFields.priority }
+            : { urgency: Number(urgency), impact: Number(impact) }),
+          ...(requesterAccess ? {} : { category_id: categoryId ? Number(categoryId) : null }),
+          ...(!requesterAccess && selectedRequesterId ? { requester_id: selectedRequesterId } : {}),
+          ...(!requesterAccess && assigneeId ? { assignee_id: Number(assigneeId) } : {}),
+          custom_fields: {
+            ...ticketFields,
+            summary: title,
+            details: descriptionForCreate,
+            ...(!requesterAccess ? {
+              user: selectedRequesterId ?? currentUser?.id,
+              category: categoryId ? Number(categoryId) : undefined,
+              urgency: Number(urgency),
+              impact: Number(impact),
+              agent: assigneeId ? Number(assigneeId) : undefined,
+            } : {}),
+          },
+        }),
+      });
+      if (!response.ok) {
+        const err = await response.json().catch(() => null);
+        const detail = err && typeof err.detail === "string" ? err.detail : (Array.isArray(err?.detail) ? err.detail.map((d: { msg?: string }) => d.msg).join(", ") : "");
+        setCreateError(detail || "Unable to submit ticket. Please check required fields and try again.");
+        return;
+      }
+      if (draftKey) window.localStorage.removeItem(draftKey);
+      const ticket = (await response.json()) as Ticket;
+      await completeUploads(ticket, rawDescription, rawExtraRichtext);
+    } finally {
+      setCreateSubmitting(false);
     }
-    if (draftKey) window.localStorage.removeItem(draftKey);
-    const ticket = (await response.json()) as Ticket;
-    await completeUploads(ticket);
   }
 
-  async function completeUploads(ticket: Ticket) {
+  async function completeUploads(ticket: Ticket, rawDescription = "", rawExtraRichtext: Record<string, string> = {}) {
+    let finalTicket = ticket;
+    const hasInlineBlobs = rawDescription.includes("blob:") || Object.values(rawExtraRichtext).some((v) => v.includes("blob:"));
+    if (hasInlineBlobs) {
+      try {
+        const resolvedDescription = await resolveInlineImagesInHtml(
+          rawDescription,
+          ticket.id,
+          apiHeaders,
+          createInlineImagesRef.current,
+          createUploadedInlineCacheRef.current,
+        );
+        const resolvedCustomFields: Record<string, string> = {};
+        for (const [key, val] of Object.entries(rawExtraRichtext)) {
+          if (val.includes("blob:")) {
+            resolvedCustomFields[key] = await resolveInlineImagesInHtml(
+              val,
+              ticket.id,
+              apiHeaders,
+              createInlineImagesRef.current,
+              createUploadedInlineCacheRef.current,
+            );
+          }
+        }
+        const descRes = await authFetch(`/api/v1/tickets/${ticket.id}/initial-description`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            description: resolvedDescription,
+            custom_fields: resolvedCustomFields,
+          }),
+        });
+        if (!descRes.ok) {
+          const err = await descRes.json().catch(() => null);
+          throw new Error((err && typeof err.detail === "string" && err.detail) || "Could not finalize inline images in ticket description.");
+        }
+        finalTicket = (await descRes.json()) as Ticket;
+      } catch (err) {
+        setCreatedTicket(finalTicket);
+        setCreateError(
+          `Ticket #${ticket.id} was created, but inline images could not be saved: ${err instanceof Error ? err.message : "Upload failed."} Retry or remove them, then press Submit ticket again.`,
+        );
+        await loadTickets();
+        return;
+      }
+    }
+
     const ids = attachmentItems.filter((item) => item.status !== "done").map((item) => item.id);
-    const failed = await uploadItems(ticket.id, ids, attachmentItems, setAttachmentItems, apiHeaders);
+    const failed = await uploadItems(finalTicket.id, ids, attachmentItems, setAttachmentItems, apiHeaders);
     if (failed) {
-      setCreatedTicket(ticket);
-      setCreateError(`Ticket #${ticket.id} was created, but ${failed} attachment${failed === 1 ? "" : "s"} could not be uploaded. Retry or remove them, then press Create ticket again.`);
+      setCreatedTicket(finalTicket);
+      setCreateError(`Ticket #${finalTicket.id} was created, but ${failed} attachment${failed === 1 ? "" : "s"} could not be uploaded. Retry or remove them, then press Submit ticket again.`);
       await loadTickets();
       return;
     }
@@ -1104,21 +1263,26 @@ function TicketWorkspace({
       ? Object.fromEntries(Object.values(formSchema.pages).flat().filter((field) => field.default_value !== null).map((field) => [field.key, field.default_value]))
       : {};
     attachmentItems.forEach(revokePreview);
+    revokePendingInlineBlobs(createInlineImagesRef.current);
+    createUploadedInlineCacheRef.current.clear();
     setCreatedTicket(null);
     setNewTitle(""); setNewDescription(""); setAttachmentItems([]); setRequesterSearch(""); setSelectedRequesterId(null); setImpact("3"); setUrgency("3"); setCategoryId(""); setAssigneeId(""); setCustomFields(defaultFields);
     if (submitAnother) {
       setNewTitle(""); setNewDescription(""); setCustomFields(defaultFields); setSubmitAnother(false);
     } else setShowCreate(false);
     await loadTickets();
-    if (ticket.type === "CHANGE" && !requesterAccess) setActiveNav("Change Calendar");
-    await selectTicket(ticket);
+    if (finalTicket.type === "CHANGE" && !requesterAccess) setActiveNav("Change Calendar");
+    await selectTicket(finalTicket);
   }
 
   function closeCreate() {
     if (unsentCount(attachmentItems) > 0 && !window.confirm("Some attachments are not saved. Are you sure you want to leave without saving them?")) return;
     attachmentItems.forEach(revokePreview);
+    revokePendingInlineBlobs(createInlineImagesRef.current);
+    createUploadedInlineCacheRef.current.clear();
     setAttachmentItems([]);
     setCreatedTicket(null);
+    setCreateError("");
     setShowCreate(false);
   }
 
@@ -1209,7 +1373,7 @@ function TicketWorkspace({
             </button>
           )}<button type="button" className="theme-toggle-btn" title={`Switch to ${resolvedTheme === "dark" ? "light" : "dark"} mode`} aria-label="Toggle theme" onClick={onToggleTheme}><Icon name={resolvedTheme === "dark" ? "sun" : "moon"} /></button><NotificationBell authorization={apiAuthorization} userId={currentUser?.id} fetchFn={authFetch} onOpenTicket={(id) => { void authFetch(`/api/v1/tickets/${id}`).then(async (response) => { if (response.ok) { const loaded = (await response.json()) as Ticket; setActiveNav(loaded.type === "CHANGE" && !requesterAccess ? "Change Calendar" : "Tickets"); await selectTicket(loaded); } else showToast("error", "That ticket is no longer available to you."); }); }} /><ProfileMenu user={currentUser} authorization={apiAuthorization} onSignOut={onSignOut} /></div></header>
       <div className="page-content">
-        {activeNav === "Settings" ? <SettingsPanel currentUser={currentUser} adminToken={token} themeMode={themeMode} onThemeChange={onThemeChange} /> : activeNav === "Workflows" ? <WorkflowPanel token={token} /> : activeNav === "Approvals" ? <ApprovalsPanel token={token} currentUser={currentUser} /> : !requesterAccess && activeNav === "Change Calendar" ? <ChangeCalendarPanel tickets={tickets} onSelectTicket={selectTicket} authFetch={authFetch} onRefreshTickets={loadTickets} teams={groups} agents={agents} changeTypeId={ticketTypes.find((item) => item.itil_class === "CHANGE")?.id ?? 4} /> : activeNav === "Overview" ? <OverviewPanel tickets={tickets} openCount={openCount} resolvedCount={resolvedCount} highPriorityCount={highPriorityCount} analytics={analytics} onRefresh={loadAnalytics} /> : activeNav === "People" ? <PeoplePanel currentUser={currentUser} requesters={requesters} agents={agents} view={peopleView} token={token} /> : activeNav === "Reports" ? <ReportsPanel tickets={tickets} priorityOptions={priorityOptions} requester={requesterAccess} analytics={analytics} onRefresh={loadAnalytics} /> : <>
+        {activeNav === "Settings" ? <SettingsPanel currentUser={currentUser} adminToken={token} themeMode={themeMode} onThemeChange={onThemeChange} /> : activeNav === "Workflows" ? <WorkflowPanel token={token} /> : activeNav === "Approvals" ? <ApprovalsPanel token={token} currentUser={currentUser} /> : !requesterAccess && activeNav === "Change Calendar" ? <ChangeCalendarPanel tickets={tickets} onSelectTicket={selectTicket} authFetch={authFetch} headers={apiHeaders} onRefreshTickets={loadTickets} teams={groups} agents={agents} changeTypeId={ticketTypes.find((item) => item.itil_class === "CHANGE")?.id ?? 4} /> : activeNav === "Overview" ? <OverviewPanel tickets={tickets} openCount={openCount} resolvedCount={resolvedCount} highPriorityCount={highPriorityCount} analytics={analytics} onRefresh={loadAnalytics} /> : activeNav === "People" ? <PeoplePanel currentUser={currentUser} requesters={requesters} agents={agents} view={peopleView} token={token} /> : activeNav === "Reports" ? <ReportsPanel tickets={tickets} priorityOptions={priorityOptions} requester={requesterAccess} analytics={analytics} onRefresh={loadAnalytics} /> : <>
         <div className="page-heading"><div><p className="kicker">Service Operations</p><h1>{activeNav === "Tickets" ? "Tickets" : activeNav}</h1><p className="subheading">{currentUser?.profile.interface === "self_service" ? "Report an incident or request a service, then track your tickets here." : queueAccess ? "Tickets assigned to you, your teams, or awaiting a technician." : "Manage, prioritize, and resolve requests across your organization."}</p></div><button className="primary-button" onClick={() => setShowCreate(true)}><span>+</span> Create ticket</button></div>
         <div className="metric-row"><div className="metric"><span className="metric-label">Open tickets</span><strong>{openCount}</strong><small className="metric-up">+12% <span>vs last week</span></small></div><div className="metric"><span className="metric-label">Awaiting response</span><strong>{tickets.filter((ticket) => ticket.status === "PENDING").length}</strong><small>Needs attention</small></div><div className="metric"><span className="metric-label">SLA compliance</span><strong>94.2%</strong><small className="metric-up">+2.4% <span>vs last month</span></small></div><div className="metric"><span className="metric-label">Avg. resolution</span><strong>6h 24m</strong><small>Across all tickets</small></div></div>
         <section className="table-card">
@@ -1462,6 +1626,10 @@ function TicketWorkspace({
               setItems={setAttachmentItems}
               headers={apiHeaders}
               createdTicketId={createdTicket?.id ?? null}
+              inlineImagesRef={createInlineImagesRef}
+              inlineImageCount={createInlineImageCount}
+              disabled={createSubmitting}
+              onInlineError={setCreateError}
             />
           ) : (
             <>
@@ -1492,11 +1660,26 @@ function TicketWorkspace({
                 })()}
               </label>
               <label>Summary<input value={newTitle} onChange={(event) => setNewTitle(event.target.value)} minLength={5} required placeholder="Summarize the issue" /></label>
-              <label>Description<textarea value={newDescription} onChange={(event) => setNewDescription(event.target.value)} minLength={10} required placeholder="Tell the support team what happened and what you need." /></label>
+              <div className="requester-field-block create-richtext-field">
+                <span className="requester-field-label">Description *</span>
+                <RichTextEditor
+                  value={newDescription}
+                  onChange={setNewDescription}
+                  placeholder="Tell the support team what happened and what you need."
+                  ariaLabel="Description"
+                  required
+                  showMacros={false}
+                  showQuickInsert
+                  disabled={createSubmitting}
+                  inlineImagesRef={createInlineImagesRef}
+                  onInlineError={setCreateError}
+                  fullscreenAriaLabel="Expanded ticket description editor"
+                />
+              </div>
               {formSchema
-                ? <DynamicFields schema={formSchema} values={customFields} onChange={(key, value) => setCustomFields((current) => ({ ...current, [key]: value }))} portal={false} />
+                ? <DynamicFields schema={formSchema} values={customFields} onChange={(key, value) => setCustomFields((current) => ({ ...current, [key]: value }))} portal={false} inlineImagesRef={createInlineImagesRef} disabled={createSubmitting} onInlineError={setCreateError} />
                 : <p className="form-help">Loading the selected ticket form…</p>}
-              <AttachmentDropzone items={attachmentItems} setItems={setAttachmentItems} headers={apiHeaders} ticketId={createdTicket?.id ?? null} />
+              <AttachmentDropzone items={attachmentItems} setItems={setAttachmentItems} headers={apiHeaders} ticketId={createdTicket?.id ?? null} existingCount={createInlineImageCount} disabled={createSubmitting} />
             </>
           )}
           {createError && <p className="error" role="alert">{createError}</p>}
@@ -1514,10 +1697,15 @@ function TicketWorkspace({
             <small>{newTitle.trim() ? "Search suggestions will appear as knowledge articles are connected to this summary." : "Start typing a Summary to see suggested articles."}</small>
           </aside>}
           <div className="modal-actions">
-            <label className="checkbox"><input type="checkbox" checked={submitAnother} onChange={(event) => setSubmitAnother(event.target.checked)} /> Create another</label>
-            <button type="button" className="secondary-button" onClick={() => { if (!newTitle && !newDescription || window.confirm("Discard this ticket draft?")) closeCreate(); }}>Cancel</button>
-            <button type="button" className="secondary-button" onClick={saveDraft}>Save draft</button>
-            <button type="submit" className="primary-button" disabled={!formSchema}>Submit ticket <Icon name="arrow" /></button>
+            <label className="checkbox"><input type="checkbox" checked={submitAnother} onChange={(event) => setSubmitAnother(event.target.checked)} disabled={createSubmitting} /> Create another</label>
+            <button type="button" className="secondary-button" disabled={createSubmitting} onClick={() => {
+              const hasTitle = requesterAccess ? Boolean(String(customFields.summary ?? "").trim()) : Boolean(newTitle.trim());
+              const rawDesc = requesterAccess ? String(customFields.details ?? "") : newDescription;
+              const hasDesc = htmlToPlainText(rawDesc).length > 0 || rawDesc.includes("<img ");
+              if ((!hasTitle && !hasDesc) || window.confirm("Discard this ticket draft?")) closeCreate();
+            }}>Cancel</button>
+            <button type="button" className="secondary-button" disabled={createSubmitting} onClick={saveDraft}>Save draft</button>
+            <button type="submit" className="primary-button" disabled={!formSchema || createSubmitting}>{createSubmitting ? "Submitting…" : "Submit ticket"} <Icon name="arrow" /></button>
           </div>
         </form>
       </div>

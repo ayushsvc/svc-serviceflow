@@ -78,6 +78,12 @@ class TicketUpdate(BaseModel):
     breach_reason: str | None = Field(default=None, max_length=1000)
 
 
+class TicketInitialDescriptionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    description: str = Field(max_length=30000)
+    custom_fields: dict[str, str] = Field(default_factory=dict)
+
+
 class TicketBulkUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     ticket_ids: list[StrictInt] = Field(min_length=1, max_length=100)
