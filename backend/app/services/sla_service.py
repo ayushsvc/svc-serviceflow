@@ -9,12 +9,14 @@ from app.models import AuditLog, SLA, SLABreachCode, SLAHoldInterval, Ticket, Us
 from app.services.sla_engine import (
     CLOSED_STATUSES,
     HOLD_STATUSES,
+    NUMERIC_TO_PRIORITY,
     add_working_minutes,
     as_utc,
     calculate_itil_priority,
     calculate_working_minutes_between,
     evaluate_ticket_sla,
     get_effective_sla_start,
+    resolve_priority_targets,
     resolve_sla_policy,
 )
 
@@ -55,7 +57,78 @@ async def get_ticket_policy_and_calendar(ticket: Ticket, db: AsyncSession) -> tu
     return policy, calendar
 
 
-async def apply_initial_sla(ticket: Ticket, db: AsyncSession, requester_user: User | None = None) -> None:
+async def recalculate_ticket_sla(
+    ticket: Ticket,
+    db: AsyncSession,
+    *,
+    policy: SLA | None = None,
+    matched_tier: str | None = None,
+    matched_reason: str | None = None,
+    recompute_effective_start: bool = False,
+) -> None:
+    """Recompute tto_due_at / ttr_due_at consistently using WorkdayCalendar and hold history."""
+    if policy is None:
+        policy, calendar = await get_ticket_policy_and_calendar(ticket, db)
+    else:
+        calendar = policy.calendar_rel
+        if not calendar and policy.calendar_id:
+            calendar = await db.scalar(select(WorkdayCalendar).where(WorkdayCalendar.id == policy.calendar_id))
+        if not calendar:
+            calendar = await db.scalar(
+                select(WorkdayCalendar)
+                .where(WorkdayCalendar.entity_id == ticket.entity_id, WorkdayCalendar.is_active.is_(True))
+                .order_by(WorkdayCalendar.id.asc())
+                .limit(1)
+            )
+    if not policy:
+        return
+
+    ticket.sla_id = policy.id
+    if matched_tier is not None:
+        ticket.sla_matched_tier = matched_tier
+    if matched_reason is not None:
+        ticket.sla_matched_reason = matched_reason
+
+    ticket.priority_code = NUMERIC_TO_PRIORITY.get(ticket.priority or 3, "P3")
+
+    opened_at = ticket.opened_at or datetime.now(UTC)
+    if recompute_effective_start or ticket.sla_effective_start_at is None:
+        ticket.sla_effective_start_at = get_effective_sla_start(opened_at, calendar)
+    effective_start = ticket.sla_effective_start_at
+
+    response_mins, resolution_mins, _ = resolve_priority_targets(policy, ticket.priority_code)
+
+    closed_holds = list(await db.scalars(
+        select(SLAHoldInterval)
+        .where(SLAHoldInterval.ticket_id == ticket.id, SLAHoldInterval.end_time.is_not(None))
+    ))
+    hold_working_mins = sum(
+        calculate_working_minutes_between(h.start_time, h.end_time, calendar)
+        for h in closed_holds
+        if h.end_time
+    )
+
+    extend_eod = bool(policy.extend_to_eod)
+    tto_due = add_working_minutes(effective_start, response_mins, calendar)
+    ttr_due = add_working_minutes(effective_start, resolution_mins, calendar, extend_to_eod=extend_eod)
+    if hold_working_mins > 0:
+        if ticket.first_responded_at is None:
+            tto_due = add_working_minutes(tto_due, hold_working_mins, calendar)
+        ttr_due = add_working_minutes(ttr_due, hold_working_mins, calendar, extend_to_eod=extend_eod)
+
+    ticket.tto_due_at = tto_due
+    ticket.ttr_due_at = ttr_due
+
+
+async def apply_initial_sla(
+    ticket: Ticket,
+    db: AsyncSession,
+    requester_user: User | None = None,
+    *,
+    explicit_sla_id: int | None = None,
+    default_sla_id: int | None = None,
+    override_priority: int | None = None,
+) -> None:
     is_vip = False
     if requester_user:
         is_vip = bool(getattr(requester_user, "is_vip", False) or getattr(requester_user, "requester_vip", False))
@@ -64,13 +137,20 @@ async def apply_initial_sla(ticket: Ticket, db: AsyncSession, requester_user: Us
         if req:
             is_vip = bool(getattr(req, "is_vip", False) or getattr(req, "requester_vip", False))
 
-    priority_code = calculate_itil_priority(ticket.impact or 3, ticket.urgency or 3, is_vip)
+    if override_priority is not None:
+        base_code = NUMERIC_TO_PRIORITY.get(override_priority, "P3")
+        if is_vip:
+            priority_code = calculate_itil_priority(override_priority, override_priority, True)
+        else:
+            priority_code = base_code
+    elif ticket.priority is not None and (ticket.impact is None or ticket.urgency is None):
+        priority_code = NUMERIC_TO_PRIORITY.get(ticket.priority, "P3")
+    else:
+        priority_code = calculate_itil_priority(ticket.impact or 3, ticket.urgency or 3, is_vip)
     ticket.priority_code = priority_code
 
     asset_id = ticket.custom_fields.get("asset_id") if isinstance(ticket.custom_fields, dict) else None
     contract_id = ticket.custom_fields.get("contract_id") if isinstance(ticket.custom_fields, dict) else None
-    rule_tags = ticket.custom_fields.get("tags") if isinstance(ticket.custom_fields, dict) else None
-    site_id = ticket.custom_fields.get("site_id") if isinstance(ticket.custom_fields, dict) else None
 
     # Load active SLAs for this entity
     entity_slas = list(await db.scalars(
@@ -82,10 +162,10 @@ async def apply_initial_sla(ticket: Ticket, db: AsyncSession, requester_user: Us
     slas_by_id = {s.id: s for s in entity_slas}
 
     resolved = resolve_sla_policy(
-        global_override_sla_id=ticket.sla_id if ticket.sla_id and is_vip else None,
+        global_override_sla_id=explicit_sla_id or (ticket.sla_id if ticket.sla_id and is_vip else None),
         asset={"sla_id": int(asset_id)} if asset_id and str(asset_id).isdigit() else None,
         contract={"sla_id": int(contract_id)} if contract_id and str(contract_id).isdigit() else None,
-        ticket_type_default_sla_id=ticket.sla_id,
+        ticket_type_default_sla_id=default_sla_id or ticket.sla_id,
         slas_by_id=slas_by_id,
     )
 
@@ -107,13 +187,11 @@ async def apply_initial_sla(ticket: Ticket, db: AsyncSession, requester_user: Us
         if not calendar:
             calendar = await db.scalar(select(WorkdayCalendar).where(WorkdayCalendar.entity_id == ticket.entity_id, WorkdayCalendar.is_active.is_(True)).order_by(WorkdayCalendar.id.asc()).limit(1))
 
-        p_targets = (policy.priorities_config or {}).get(priority_code, {"response_mins": 60, "resolution_mins": 480})
         opened_at = ticket.opened_at or datetime.now(UTC)
         effective_start = get_effective_sla_start(opened_at, calendar)
         ticket.sla_effective_start_at = effective_start
 
-        response_mins = int(p_targets.get("response_mins") or 60)
-        resolution_mins = int(p_targets.get("resolution_mins") or 480)
+        response_mins, resolution_mins, _ = resolve_priority_targets(policy, priority_code)
 
         ticket.tto_due_at = add_working_minutes(effective_start, response_mins, calendar)
         ticket.ttr_due_at = add_working_minutes(effective_start, resolution_mins, calendar, extend_to_eod=bool(policy.extend_to_eod))
@@ -204,8 +282,7 @@ async def handle_requester_reply_resume(ticket: Ticket, user: User, db: AsyncSes
             if policy and policy.reset_response_on_user_reply:
                 ticket.first_responded_at = None
                 ticket.response_breach_triggered = False
-                p_targets = (policy.priorities_config or {}).get(ticket.priority_code or "P3", {})
-                resp_mins = int(p_targets.get("response_mins") or 60)
+                resp_mins, _, _ = resolve_priority_targets(policy, ticket.priority_code or "P3")
                 ticket.tto_due_at = add_working_minutes(datetime.now(UTC), resp_mins, calendar)
 
             return True
@@ -287,3 +364,101 @@ async def evaluate_ticket_live(ticket: Ticket, db: AsyncSession) -> dict[str, An
         .order_by(SLAHoldInterval.start_time.asc())
     ))
     return evaluate_ticket_sla(ticket, policy, calendar, intervals)
+
+
+def build_ticket_sla_state(ticket: Ticket, eval_res: dict[str, Any]) -> dict[str, Any]:
+    """Build unified ticket.sla_state payload from evaluate_ticket_sla output."""
+    resp = eval_res.get("response", {})
+    res = eval_res.get("resolution", {})
+    resp_due = resp.get("due_at")
+    res_due = res.get("due_at")
+    resp_breached = bool(resp.get("breached") or ticket.response_breach_triggered)
+    res_breached = bool(res.get("breached") or ticket.breach_triggered)
+    return {
+        "health": eval_res.get("health", "on_track"),
+        "is_paused": bool(eval_res.get("is_on_hold")),
+        "is_closed": bool(eval_res.get("is_closed")),
+        "priority_code": ticket.priority_code or NUMERIC_TO_PRIORITY.get(ticket.priority or 3, "P3"),
+        "matched_tier": ticket.sla_matched_tier or "SITE_DEFAULT",
+        "matched_reason": ticket.sla_matched_reason,
+        "first_responded_at": ticket.first_responded_at.isoformat() if ticket.first_responded_at else None,
+        "response_breached": resp_breached,
+        "resolution_breached": res_breached,
+        "response_remaining_minutes": resp.get("remaining_minutes"),
+        "resolution_remaining_minutes": res.get("remaining_minutes"),
+        "response_target_minutes": resp.get("target_minutes"),
+        "resolution_target_minutes": res.get("target_minutes"),
+        "response_due_at": resp_due.isoformat() if hasattr(resp_due, "isoformat") else resp_due,
+        "resolution_due_at": res_due.isoformat() if hasattr(res_due, "isoformat") else res_due,
+        "warn1_triggered": bool(ticket.warn1_triggered),
+        "warn2_triggered": bool(ticket.warn2_triggered),
+        "breach_triggered": res_breached,
+        "breach_code": ticket.breach_code,
+        "breach_reason": ticket.breach_reason,
+    }
+
+
+async def evaluate_tickets_batch(
+    tickets: list[Ticket],
+    db: AsyncSession,
+    *,
+    entity_id: int | None = None,
+    now_dt: datetime | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Batch-evaluate live SLA states for a list of tickets without N+1 queries."""
+    if not tickets:
+        return {}
+
+    target_entity_id = entity_id if entity_id is not None else tickets[0].entity_id
+    sla_ids = {t.sla_id for t in tickets if t.sla_id is not None}
+
+    entity_slas = list(await db.scalars(
+        select(SLA)
+        .options(selectinload(SLA.calendar_rel))
+        .where(
+            (SLA.entity_id == target_entity_id) | (SLA.id.in_(sla_ids) if sla_ids else SLA.id == -1)
+        )
+        .order_by(SLA.id.asc())
+    ))
+    slas_by_id = {s.id: s for s in entity_slas}
+    default_sla = next((s for s in entity_slas if s.is_active and s.is_default), None)
+    if default_sla is None:
+        default_sla = next((s for s in entity_slas if s.is_active), entity_slas[0] if entity_slas else None)
+
+    calendars = list(await db.scalars(
+        select(WorkdayCalendar)
+        .where(WorkdayCalendar.entity_id == target_entity_id)
+        .order_by(WorkdayCalendar.id.asc())
+    ))
+    calendars_by_id = {c.id: c for c in calendars}
+    default_calendar = next((c for c in calendars if c.is_active), calendars[0] if calendars else None)
+
+    ticket_ids = [t.id for t in tickets if t.id is not None]
+    holds_by_ticket: dict[int, list[SLAHoldInterval]] = {}
+    if ticket_ids:
+        all_holds = list(await db.scalars(
+            select(SLAHoldInterval)
+            .where(SLAHoldInterval.ticket_id.in_(ticket_ids))
+            .order_by(SLAHoldInterval.start_time.asc())
+        ))
+        for h in all_holds:
+            holds_by_ticket.setdefault(h.ticket_id, []).append(h)
+
+    results: dict[int, dict[str, Any]] = {}
+    for ticket in tickets:
+        policy = slas_by_id.get(ticket.sla_id) if ticket.sla_id else None
+        if policy is None:
+            policy = default_sla
+        calendar = None
+        if policy is not None:
+            calendar = policy.calendar_rel or (calendars_by_id.get(policy.calendar_id) if policy.calendar_id else None)
+        if calendar is None:
+            calendar = default_calendar
+        results[ticket.id] = evaluate_ticket_sla(
+            ticket,
+            policy,
+            calendar,
+            holds_by_ticket.get(ticket.id, []),
+            now_dt=now_dt,
+        )
+    return results

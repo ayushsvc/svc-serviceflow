@@ -59,6 +59,10 @@ type LiveSLAState = {
     breached: boolean;
     due_at: string;
   };
+  thresholds?: {
+    warning1_pct: number;
+    warning2_pct: number;
+  };
 };
 
 export default function SLADetailsPanel({
@@ -141,6 +145,36 @@ export default function SLADetailsPanel({
   const respPct = Math.min(100, Math.max(0, liveState?.response?.percent ?? 0));
   const resPct = Math.min(100, Math.max(0, liveState?.resolution?.percent ?? 0));
 
+  const warn1Pct = liveState?.thresholds?.warning1_pct ?? 50;
+  const warn2Pct = liveState?.thresholds?.warning2_pct ?? 75;
+  const responseDone = Boolean(firstRespondedAt || liveState?.response?.responded);
+  const responseHealth = liveState?.response
+    ? (liveState.response.breached
+        ? "breached"
+        : liveState.response.met
+          ? "met"
+          : isPaused
+            ? "paused"
+            : liveState.response.percent >= warn2Pct
+              ? "warning_2"
+              : liveState.response.percent >= warn1Pct
+                ? "warning_1"
+                : "on_track")
+    : undefined;
+  const resolutionHealth = liveState?.resolution
+    ? (liveState.resolution.breached
+        ? "breached"
+        : liveState.resolution.met
+          ? "met"
+          : isPaused
+            ? "paused"
+            : liveState.resolution.percent >= warn2Pct
+              ? "warning_2"
+              : liveState.resolution.percent >= warn1Pct
+                ? "warning_1"
+                : "on_track")
+    : liveState?.health;
+
   function getBarColor(pct: number, breached?: boolean) {
     if (breached) return "var(--danger)";
     if (pct >= 75) return "#ea580c";
@@ -202,7 +236,9 @@ export default function SLADetailsPanel({
             dueAt={ttoDueAt || liveState?.response?.due_at}
             solvedAt={firstRespondedAt || (liveState?.response?.responded ? liveState?.response?.due_at : undefined)}
             isPaused={isPaused}
-            health={liveState?.response?.breached ? "breached" : liveState?.response?.met ? "met" : undefined}
+            isClosed={responseDone}
+            remainingMinutes={liveState?.response?.remaining_minutes}
+            health={responseHealth}
           />
         </div>
         <div style={{ height: "6px", width: "100%", backgroundColor: "var(--line)", borderRadius: "3px", overflow: "hidden", marginBottom: "6px" }}>
@@ -237,7 +273,9 @@ export default function SLADetailsPanel({
             dueAt={ttrDueAt || liveState?.resolution?.due_at}
             solvedAt={solvedAt || closedAt}
             isPaused={isPaused}
-            health={liveState?.resolution?.breached ? "breached" : liveState?.resolution?.met ? "met" : undefined}
+            isClosed={isDone}
+            remainingMinutes={liveState?.resolution?.remaining_minutes}
+            health={resolutionHealth}
           />
         </div>
         <div style={{ height: "6px", width: "100%", backgroundColor: "var(--line)", borderRadius: "3px", overflow: "hidden", marginBottom: "6px" }}>

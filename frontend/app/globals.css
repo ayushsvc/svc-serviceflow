@@ -2927,11 +2927,11 @@ tbody tr:last-child td { border-bottom: 0; }
   border-color: var(--warning-border);
   background: var(--surface);
 }
-.rich-mode-bar {
+.rich-composer .reply-type {
   padding: 6px 10px;
   gap: 8px;
 }
-.rich-composer.is-private .rich-mode-bar {
+.rich-composer.is-private .reply-type {
   background: var(--warning-soft);
 }
 .rich-mode-tabs {

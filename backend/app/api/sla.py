@@ -26,7 +26,9 @@ from app.services.sla_engine import (
     evaluate_ticket_sla,
 )
 from app.services.sla_service import (
+    build_ticket_sla_state,
     evaluate_ticket_live,
+    evaluate_tickets_batch,
     get_ticket_policy_and_calendar,
     handle_status_sla_transition,
 )
@@ -389,43 +391,48 @@ async def get_sla_analytics(user: CurrentUser, db: DbSession) -> dict[str, Any]:
             "breach_reasons": {},
         }
 
+    evals_by_ticket = await evaluate_tickets_batch(all_tickets, db, entity_id=user.entity_id)
+
     resp_breached = 0
     res_breached = 0
+    any_breached = 0
     paused = 0
     on_track = 0
-    resolved_mttr_mins: list[int] = []
+    resolved_mttr_mins: list[float] = []
     breach_reasons: dict[str, int] = {}
 
-    now = datetime.now(UTC)
     for t in all_tickets:
-        is_closed = (t.status or "").upper() in CLOSED_STATUSES
-        is_paused = (t.status or "").lower() in HOLD_STATUSES
+        eval_res = evals_by_ticket.get(t.id, {})
+        resp_info = eval_res.get("response", {})
+        res_info = eval_res.get("resolution", {})
+        is_paused = bool(eval_res.get("is_on_hold"))
+        is_closed = bool(eval_res.get("is_closed"))
 
-        if is_paused:
-            paused += 1
+        is_resp_breach = bool(t.response_breach_triggered or resp_info.get("breached"))
+        is_res_breach = bool(t.breach_triggered or res_info.get("breached"))
 
-        # Response SLA check
-        tto_utc = as_utc(t.tto_due_at)
-        ttr_utc = as_utc(t.ttr_due_at)
-        if t.response_breach_triggered or (tto_utc and not t.first_responded_at and not is_closed and now > tto_utc):
+        if is_resp_breach:
             resp_breached += 1
-
-        # Resolution SLA check
-        if t.breach_triggered or (ttr_utc and not is_closed and now > ttr_utc):
+        if is_res_breach:
             res_breached += 1
             if t.breach_code:
                 breach_reasons[t.breach_code] = breach_reasons.get(t.breach_code, 0) + 1
-        else:
-            if not is_paused:
-                on_track += 1
+        if is_resp_breach or is_res_breach:
+            any_breached += 1
 
-        if is_closed and t.solved_at and t.opened_at:
-            mins = max(0, int((t.solved_at - t.opened_at).total_seconds() // 60))
-            resolved_mttr_mins.append(mins)
+        if is_paused:
+            paused += 1
+        elif not is_res_breach:
+            on_track += 1
+
+        if is_closed:
+            elapsed = res_info.get("elapsed_minutes")
+            if elapsed is not None:
+                resolved_mttr_mins.append(float(elapsed))
 
     resp_comp = round(((total - resp_breached) / total) * 100, 1)
     res_comp = round(((total - res_breached) / total) * 100, 1)
-    overall_comp = round(((total - max(resp_breached, res_breached)) / total) * 100, 1)
+    overall_comp = round(((total - any_breached) / total) * 100, 1)
     avg_mttr = round(sum(resolved_mttr_mins) / len(resolved_mttr_mins), 1) if resolved_mttr_mins else 0
 
     return {

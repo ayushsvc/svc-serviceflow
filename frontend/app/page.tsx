@@ -19,6 +19,7 @@ import { DrawerTab, DrawerTabs, TabPanel } from "./components/DrawerTabs";
 import TicketActionsMenu from "./components/TicketActionsMenu";
 import TicketDetailsTab from "./components/TicketDetailsTab";
 import SLALiveBadge from "./components/SLALiveBadge";
+import SLAModal from "./components/SLAModal";
 import SLAStudioModal from "./components/SLAStudioModal";
 import { TicketLinksTab, TicketSolutionsTab } from "./components/TicketLinksAndKedb";
 import ChangeCalendarPanel from "./components/ChangeCalendarPanel";
@@ -59,6 +60,8 @@ type Ticket = {
   urgency?: number;
   impact?: number;
   opened_at: string;
+  solved_at?: string | null;
+  closed_at?: string | null;
   ttr_due_at?: string | null;
   assignee_id?: number | null;
   assignee_name?: string | null;
@@ -87,6 +90,9 @@ type Ticket = {
     matched_tier?: string;
     response_breached?: boolean;
     resolution_breached?: boolean;
+    response_remaining_minutes?: number | null;
+    resolution_remaining_minutes?: number | null;
+    resolution_due_at?: string | null;
   } | null;
 };
 type TimelineItem = { kind: string; body: string; created_at: string; state?: string; is_private?: boolean; private?: boolean; actor_name?: string | null; label?: string | null };
@@ -451,6 +457,7 @@ function TicketWorkspace({
   const [createError, setCreateError] = useState("");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [slaStudioOpen, setSlaStudioOpen] = useState(false);
+  const [quickBreachTarget, setQuickBreachTarget] = useState<{ ticketId: number; status: string } | null>(null);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("activity");
   const [peopleView, setPeopleView] = useState<"all" | "technicians" | "requesters" | "users">("all");
   const { toast, show: showToast, dismiss: dismissToast } = useToast();
@@ -815,21 +822,34 @@ function TicketWorkspace({
     setError("");
     await loadTickets();
   }
-  async function quickUpdateStatus(ticket: Ticket, newStatus: string) {
+  async function quickUpdateStatus(ticket: Ticket, newStatus: string, breachCode?: string, breachReason?: string) {
     try {
+      const payload: Record<string, unknown> = { status: newStatus };
+      if (breachCode) payload.breach_code = breachCode;
+      if (breachReason) payload.breach_reason = breachReason;
       const response = await authFetch(`/api/v1/tickets/${ticket.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus }),
+        body: JSON.stringify(payload),
       });
       if (!response.ok) {
         const detail = ((await response.json().catch(() => ({}))) as { detail?: string }).detail;
+        if (response.status === 400 && (detail || "").toLowerCase().includes("breach")) {
+          setQuickBreachTarget({ ticketId: ticket.id, status: newStatus });
+          return;
+        }
         showToast("error", detail || "Could not update status.");
+        if (breachCode) {
+          throw new Error(detail || "Could not update status.");
+        }
         return;
       }
       showToast("success", `Ticket #${ticket.id} status updated to ${statusLabels[newStatus] ?? newStatus}.`);
       await Promise.all([selectTicket(ticket), loadTickets()]);
-    } catch {
+    } catch (err) {
+      if (breachCode) {
+        throw err instanceof Error ? err : new Error("Network error updating ticket status.");
+      }
       showToast("error", "Network error updating ticket status.");
     }
   }
@@ -1129,11 +1149,14 @@ function TicketWorkspace({
     if (column === "assignee_id") return <span className="assignee"><span className="avatar avatar-orange">AT</span>{ticket.assignee_id ? "Assigned" : "Unassigned"}</span>;
     if (column === "ttr_due_at") {
       const isPaused = ticket.status === "PENDING" || ticket.sla_paused;
+      const isClosed = ["SOLVED", "CLOSED"].includes(ticket.status);
       return (
         <SLALiveBadge
-          dueAt={ticket.ttr_due_at}
-          solvedAt={["SOLVED", "CLOSED"].includes(ticket.status) ? "resolved" : undefined}
+          dueAt={ticket.ttr_due_at || ticket.sla_state?.resolution_due_at}
+          solvedAt={ticket.solved_at || ticket.closed_at || undefined}
           isPaused={isPaused}
+          isClosed={isClosed}
+          remainingMinutes={ticket.sla_state?.resolution_remaining_minutes}
           health={ticket.sla_state?.health}
         />
       );
@@ -1465,7 +1488,7 @@ function TicketWorkspace({
                 <datalist id="requester-options">{requesters.map((requester) => <option key={requester.id} value={`${requester.name} — ${requester.email}`} />)}</datalist>
                 {selectedRequesterId && (() => {
                   const requester = requesters.find((item) => item.id === selectedRequesterId);
-                  return requester ? <span className="requester-card"><strong>{requester.name}</strong><small>{requester.email} · Organisation: current entity · Active requester</small><span className="badge-vip">VIP</span></span> : null;
+                  return requester ? <span className="requester-card"><strong>{requester.name}</strong><small>{requester.email} · Organisation: current entity · Active requester</small></span> : null;
                 })()}
               </label>
               <label>Summary<input value={newTitle} onChange={(event) => setNewTitle(event.target.value)} minLength={5} required placeholder="Summarize the issue" /></label>
@@ -1504,6 +1527,18 @@ function TicketWorkspace({
         isOpen={slaStudioOpen}
         onClose={() => setSlaStudioOpen(false)}
       />
+      {quickBreachTarget && selected && quickBreachTarget.ticketId === selected.id && (
+        <SLAModal
+          ticketId={quickBreachTarget.ticketId}
+          targetStatus={quickBreachTarget.status}
+          authorization={apiAuthorization}
+          isOpen={true}
+          onClose={() => setQuickBreachTarget(null)}
+          onSubmit={async (breachCode, breachReason) => {
+            await quickUpdateStatus(selected, quickBreachTarget.status, breachCode, breachReason);
+          }}
+        />
+      )}
     </div>;
 }
 

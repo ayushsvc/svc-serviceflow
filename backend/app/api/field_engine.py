@@ -5,10 +5,11 @@ from fastapi import APIRouter, Body, HTTPException, Query, status
 from sqlalchemy import delete, desc, func, or_, select
 
 from app.deps import CurrentUser, DbSession, require_admin, require_helpdesk
-from app.models import BusinessRule, Category, CategoryTeam, FieldDefinition, Group, PriorityMatrix, SLA, TicketTypeDefinition, TicketTypeField, User
+from app.models import BusinessRule, Category, CategoryTeam, Entity, FieldDefinition, Group, PriorityMatrix, SLA, TicketTypeDefinition, TicketTypeField, User, WorkdayCalendar
 from app.schemas_field_engine import AssignmentPreview, FieldDefinitionCreate, FieldDefinitionRead, FormField, FormSchemaRead, PriorityMatrixPayload, PriorityMatrixRead, SlaPreview, TicketTypeCreate, TicketTypeRead
 from app.services.audit import record_audit
 from app.services.field_engine import REQUESTER_FORM_FIELDS, field_role_for_user, get_type_fields, sanitize_field_values, validate_condition
+from app.services.sla_engine import NUMERIC_TO_PRIORITY, add_working_minutes, get_effective_sla_start, resolve_priority_targets
 from app.services.tickets import calculate_matrix_priority, priority_label
 
 router = APIRouter(tags=["field-engine"])
@@ -329,10 +330,45 @@ async def assignment_preview(
     agent = await db.get(User, agent_id) if agent_id else None
     matrix = await _get_matrix(db, user.entity_id)
     priority = calculate_matrix_priority(urgency, impact, matrix.matrix)
-    sla = await db.scalar(select(SLA).where(SLA.id == ticket_type.default_sla_id, SLA.entity_id == user.entity_id, SLA.is_active.is_(True))) if ticket_type.default_sla_id else await db.scalar(select(SLA).where(SLA.entity_id == user.entity_id, SLA.is_active.is_(True)).order_by(SLA.id))
-    now = datetime.now(UTC)
+    sla = None
+    if ticket_type.default_sla_id:
+        sla = await db.scalar(select(SLA).where(SLA.id == ticket_type.default_sla_id, SLA.entity_id == user.entity_id, SLA.is_active.is_(True)))
+    if sla is None:
+        entity_name = await db.scalar(select(Entity.name).where(Entity.id == user.entity_id))
+        sla = await db.scalar(
+            select(SLA).where(
+                SLA.entity_id == user.entity_id,
+                SLA.name == f"{entity_name} Priority {priority} SLA",
+                SLA.is_active.is_(True),
+            )
+        )
+    if sla is None:
+        sla = await db.scalar(
+            select(SLA)
+            .where(SLA.entity_id == user.entity_id, SLA.is_active.is_(True))
+            .order_by(SLA.is_default.desc(), SLA.id.asc())
+        )
+    response_target: str | None = None
+    fix_target: str | None = None
+    if sla is not None:
+        calendar = None
+        if sla.calendar_id:
+            calendar = await db.scalar(select(WorkdayCalendar).where(WorkdayCalendar.id == sla.calendar_id))
+        if calendar is None:
+            calendar = await db.scalar(
+                select(WorkdayCalendar)
+                .where(WorkdayCalendar.entity_id == user.entity_id, WorkdayCalendar.is_active.is_(True))
+                .order_by(WorkdayCalendar.id.asc())
+                .limit(1)
+            )
+        now = datetime.now(UTC)
+        eff_start = get_effective_sla_start(now, calendar)
+        priority_code = NUMERIC_TO_PRIORITY.get(priority, "P3")
+        resp_mins, res_mins, _ = resolve_priority_targets(sla, priority_code)
+        response_target = add_working_minutes(eff_start, resp_mins, calendar).isoformat()
+        fix_target = add_working_minutes(eff_start, res_mins, calendar, extend_to_eod=bool(sla.extend_to_eod)).isoformat()
     return AssignmentPreview(team_id=team.id if team else None, team_name=team.name if team else None, agent_id=agent.id if agent else None, agent_name=agent.name if agent else None, priority=priority, sla=SlaPreview(
         sla_id=sla.id if sla else None, sla_name=sla.name if sla else None,
-        response_target=(now + timedelta(minutes=sla.tto_minutes)).isoformat() if sla else None,
-        fix_target=(now + timedelta(minutes=sla.ttr_minutes)).isoformat() if sla else None,
+        response_target=response_target,
+        fix_target=fix_target,
     ))

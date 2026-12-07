@@ -18,7 +18,7 @@ class WorkdayCalendarBase(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     timezone: str = Field(default="UTC", max_length=64)
     is_24_7: bool = False
-    workdays: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4])
+    workdays: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5])
     start_time: str = Field(default="09:00", pattern=r"^\d{2}:\d{2}$")
     end_time: str = Field(default="17:00", pattern=r"^\d{2}:\d{2}$")
     breaks: list[dict[str, str]] = Field(default_factory=list)

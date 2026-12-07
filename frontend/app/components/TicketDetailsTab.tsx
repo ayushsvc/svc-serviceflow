@@ -110,7 +110,7 @@ export default function TicketDetailsTab({ ticket, authorization, staff, categor
       case "agent": return ticket.assignee_name || (ticket.assignee_id ? `User #${ticket.assignee_id}` : "Unassigned");
       case "source": return ticket.source ?? EMPTY;
       case "flag": return ticket.flagged ? "Flagged" : "Not flagged";
-      case "sla": return staff ? slaState(ticket.ttr_due_at, ticket.solved_at ?? ticket.closed_at) : EMPTY;
+      case "sla": return staff ? slaState(ticket.ttr_due_at, ticket.solved_at ?? ticket.closed_at, ticket.sla_paused) : EMPTY;
       default: {
         const value = custom[field.key];
         if (value === undefined || value === null || value === "") return EMPTY;

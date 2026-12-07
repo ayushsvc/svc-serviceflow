@@ -55,6 +55,7 @@ async def _check_sla_breaches() -> None:
     async with SessionLocal() as db:
         now = datetime.now(UTC)
         query = select(Ticket).where(
+            Ticket.deleted_at.is_(None),
             Ticket.status.not_in(["SOLVED", "CLOSED"]),
         )
         if exempt_titles:
@@ -66,7 +67,10 @@ async def _check_sla_breaches() -> None:
             health = eval_res.get("health", "on_track")
             res_info = eval_res.get("resolution", {})
             resp_info = eval_res.get("response", {})
-            res_pct = res_info.get("pct", 0.0)
+            thresholds = eval_res.get("thresholds", {})
+            warn1_pct = float(thresholds.get("warning1_pct", 50.0))
+            warn2_pct = float(thresholds.get("warning2_pct", 75.0))
+            res_pct = float(res_info.get("percent", 0.0))
 
             # 1. Check Response Breach
             if resp_info.get("breached") and not ticket.response_breach_triggered:
@@ -86,9 +90,12 @@ async def _check_sla_breaches() -> None:
                     ticket.breach_triggered = True
                     policy, _ = await get_ticket_policy_and_calendar(ticket, db)
                     auto_escalate = getattr(policy, "auto_escalate_on_breach", True) if policy else True
+                    previous_priority = ticket.priority
+                    # Preserve contracted SLA baseline tier before bumping queue priority
+                    if not ticket.priority_code:
+                        ticket.priority_code = NUMERIC_TO_PRIORITY.get(previous_priority or 3, "P3")
                     if auto_escalate and ticket.priority > 1:
                         ticket.priority = max(ticket.priority - 1, 1)
-                        ticket.priority_code = NUMERIC_TO_PRIORITY.get(ticket.priority, "P1")
                     db.add(
                         AuditLog(
                             entity="sla",
@@ -96,6 +103,7 @@ async def _check_sla_breaches() -> None:
                             action="sla_breached",
                             diff={
                                 "priority": ticket.priority,
+                                "escalated_from_priority": previous_priority,
                                 "priority_code": ticket.priority_code,
                                 "ttr_due_at": ticket.ttr_due_at.isoformat() if ticket.ttr_due_at else None,
                             },
@@ -103,8 +111,8 @@ async def _check_sla_breaches() -> None:
                     )
                     breached_ticket_ids.append(ticket.id)
 
-            # 3. Check Stage 2 Warning (75%)
-            elif (res_pct >= 75.0 or health == "warning_2") and not ticket.warn2_triggered:
+            # 3. Check Stage 2 Warning (configured threshold, default 75%)
+            elif (res_pct >= warn2_pct or health == "warning_2") and not ticket.warn2_triggered:
                 ticket.warn2_triggered = True
                 db.add(
                     AuditLog(
@@ -116,8 +124,8 @@ async def _check_sla_breaches() -> None:
                 )
                 warn2_ticket_ids.append(ticket.id)
 
-            # 4. Check Stage 1 Warning (50%)
-            elif (res_pct >= 50.0 or health == "warning_1") and not ticket.warn1_triggered:
+            # 4. Check Stage 1 Warning (configured threshold, default 50%)
+            elif (res_pct >= warn1_pct or health == "warning_1") and not ticket.warn1_triggered:
                 ticket.warn1_triggered = True
                 db.add(
                     AuditLog(

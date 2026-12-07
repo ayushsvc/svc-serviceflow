@@ -9,7 +9,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.deps import CurrentUser, DbSession, require_admin, require_helpdesk
 from app.models import AuditLog, BusinessRule, Category, Entity, Group, GroupMember, ListProfile, PriorityMatrix, Profile, SLA, Ticket, TicketActor, TicketDocument, TicketFollowup, TicketLink, TicketSolution, TicketTask, TicketTypeDefinition, TicketWorkflow, User, WorkflowApproval
 from app.schemas_tickets import ActorCreate, ActorRead, AssignableUserRead, CascadeResolvePayload, CascadeResolveResult, CategoryCreate, CategoryRead, FollowupCreate, FollowupRead, GroupRead, KedbEntry, LinkCreate, LinkRead, ListProfileCreate, ListProfileRead, ListProfileUpdate, RequesterRead, SolutionCreate, SolutionRead, TaskCreate, TaskRead, TicketAssignRequest, TicketAssignResult, TicketBulkResult, TicketBulkUpdate, TicketCreate, TicketListResponse, TicketRead, TicketUpdate
-from app.services.automation import calculate_sla_deadlines, conditions_match
+from app.services.automation import conditions_match
 from app.services.tickets import calculate_priority, priority_label, priority_options, priority_urgency_impact, requester_priority_value, transition_status
 from app.workers.tasks import send_associated_notifications, send_ticket_notification
 from app.services.activity import collect_diff_lookup_ids, format_audit_event, ticket_audit_filter
@@ -18,6 +18,7 @@ from app.services.field_engine import REQUESTER_FORM_FIELDS, field_role_for_user
 from app.services.content import is_polite_acknowledgment, rich_text_to_plain, sanitize_rich_text, sanitize_ticket_description
 from app.services.attachments import can_see_private_items, live_followup_filter, visible_document_filter
 from app.services.bulk_tickets import apply_ticket_update, bulk_update_tickets as run_bulk_ticket_update, dispatch_ticket_update_effects
+from app.services.sla_service import build_ticket_sla_state, evaluate_ticket_live, evaluate_tickets_batch
 from app.services.ticket_filters import (
     TicketFilters,
     all_filters,
@@ -139,7 +140,7 @@ async def get_scoped_ticket(ticket_id: int, user: User, db: DbSession) -> Ticket
     )
 
 
-def ticket_response_data(ticket: Ticket, user: User) -> dict[str, Any]:
+def ticket_response_data(ticket: Ticket, user: User, eval_res: dict[str, Any] | None = None) -> dict[str, Any]:
     from datetime import UTC, datetime
     from app.services.sla_engine import CLOSED_STATUSES, HOLD_STATUSES, as_utc
 
@@ -154,6 +155,13 @@ def ticket_response_data(ticket: Ticket, user: User) -> dict[str, Any]:
         ticket.priority,
         requester=field_role_for_user(user) == "Requester",
     )
+    if eval_res is not None:
+        sla_state = build_ticket_sla_state(ticket, eval_res)
+        data["sla_paused"] = bool(sla_state["is_paused"])
+        data["priority_code"] = sla_state["priority_code"]
+        data["sla_state"] = sla_state
+        return data
+
     now = datetime.now(UTC)
     is_paused = (ticket.status or "").lower() in HOLD_STATUSES
     is_closed = (ticket.status or "").upper() in CLOSED_STATUSES
@@ -162,13 +170,25 @@ def ticket_response_data(ticket: Ticket, user: User) -> dict[str, Any]:
     res_breached = bool(ticket.breach_triggered or (ttr_utc and not is_closed and now > ttr_utc))
     resp_breached = bool(ticket.response_breach_triggered or (tto_utc and not ticket.first_responded_at and not is_closed and now > tto_utc))
 
-    health = "breached" if res_breached else ("paused" if is_paused else ("warning_2" if ticket.warn2_triggered else ("warning_1" if ticket.warn1_triggered else "on_track")))
+    if is_closed:
+        health = "breached" if (res_breached or resp_breached) else "met"
+    elif is_paused:
+        health = "breached" if res_breached else "paused"
+    elif res_breached:
+        health = "breached"
+    elif ticket.warn2_triggered:
+        health = "warning_2"
+    elif ticket.warn1_triggered:
+        health = "warning_1"
+    else:
+        health = "on_track"
 
     data["sla_paused"] = is_paused
     data["priority_code"] = ticket.priority_code or f"P{ticket.priority}"
     data["sla_state"] = {
         "health": health,
         "is_paused": is_paused,
+        "is_closed": is_closed,
         "priority_code": ticket.priority_code or f"P{ticket.priority}",
         "matched_tier": ticket.sla_matched_tier or "SITE_DEFAULT",
         "matched_reason": ticket.sla_matched_reason,
@@ -465,23 +485,31 @@ async def list_tickets(
     order_column = sort_columns[sort]
     order_expression = order_column.asc() if direction == "asc" else desc(order_column)
     result = await db.execute(base.order_by(order_expression, Ticket.id.desc()).offset((page - 1) * page_size).limit(page_size))
-    rows = [
-        {
-            **{column: getattr(ticket, column) for column in TicketRead.model_fields if hasattr(ticket, column)},
-            "description": sanitize_rich_text(ticket.description or ""),
-            "status_label": status_label(ticket.status),
-            "team_id": route_team_id if user.profile.interface != "self_service" else None,
-            "requester_name": requester.name if user.profile.interface != "self_service" else None,
-            "requester_active": requester.is_active if user.profile.interface != "self_service" else None,
-            "requester_vip": False if user.profile.interface != "self_service" else None,
-            "flagged": ticket.flagged if user.profile.interface != "self_service" else None,
-            "priority_label": priority_label(
-                ticket.priority,
-                requester=field_role_for_user(user) == "Requester",
-            ),
-        }
-        for ticket, requester, route_team_id in result.all()
-    ]
+    fetched = result.all()
+    evals_by_ticket = await evaluate_tickets_batch([ticket for ticket, _, _ in fetched], db, entity_id=user.entity_id)
+    rows = []
+    for ticket, requester, route_team_id in fetched:
+        eval_res = evals_by_ticket.get(ticket.id)
+        sla_state = build_ticket_sla_state(ticket, eval_res) if eval_res is not None else None
+        rows.append(
+            {
+                **{column: getattr(ticket, column) for column in TicketRead.model_fields if hasattr(ticket, column)},
+                "description": sanitize_rich_text(ticket.description or ""),
+                "status_label": status_label(ticket.status),
+                "team_id": route_team_id if user.profile.interface != "self_service" else None,
+                "requester_name": requester.name if user.profile.interface != "self_service" else None,
+                "requester_active": requester.is_active if user.profile.interface != "self_service" else None,
+                "requester_vip": False if user.profile.interface != "self_service" else None,
+                "flagged": ticket.flagged if user.profile.interface != "self_service" else None,
+                "priority_label": priority_label(
+                    ticket.priority,
+                    requester=field_role_for_user(user) == "Requester",
+                ),
+                "sla_paused": bool(sla_state["is_paused"]) if sla_state else ticket.sla_paused,
+                "priority_code": (sla_state["priority_code"] if sla_state else ticket.priority_code) or f"P{ticket.priority}",
+                "sla_state": sla_state,
+            }
+        )
     return {
         "items": rows,
         "page": page,
@@ -796,8 +824,9 @@ async def get_ticket(ticket_id: int, user: CurrentUser, db: DbSession) -> dict:
     requester_name = await db.scalar(select(User.name).where(User.id == ticket.requester_id))
     routed_team_id = await db.scalar(select(ticket_route_team_id()).where(Ticket.id == ticket.id))
     routed_team_name = await db.scalar(select(Group.name).where(Group.id == routed_team_id)) if routed_team_id else None
+    eval_res = await evaluate_ticket_live(ticket, db)
     detail = {
-        **ticket_response_data(ticket, user),
+        **ticket_response_data(ticket, user, eval_res),
         "requester_name": requester_name,
         "assignee_name": assigned_name,
         "team_id": routed_team_id,
@@ -875,6 +904,7 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
         if ticket_type.itil_class != payload.type:
             raise HTTPException(status_code=422, detail="Ticket type is not available in the self-service portal")
     requester_id = user.id
+    requester_obj: User | None = user if is_requester else None
     if not is_requester and payload.requester_id is not None:
         requested_user = await db.scalar(select(User).where(
             User.id == payload.requester_id,
@@ -884,6 +914,7 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
         if requested_user is None:
             raise HTTPException(status_code=422, detail="Requester is outside your entity or inactive")
         requester_id = requested_user.id
+        requester_obj = requested_user
     if "sla" in field_values and not has_profile_right(user, "override_sla"):
         raise HTTPException(status_code=403, detail="SLA override permission required")
     trusted_field_values = {"user": requester_id, "organisation": user.entity_id}
@@ -932,6 +963,7 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
         ticket.status = "ASSIGNED"
     db.add(ticket)
     await db.flush()
+    candidate_default_sla_id: int | None = None
     if requested_sla_id:
         sla = await db.scalar(
             select(SLA).where(
@@ -940,31 +972,51 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
                 SLA.is_active.is_(True),
             )
         )
-    else:
-        entity_name = await db.scalar(select(Entity.name).where(Entity.id == user.entity_id))
-        sla = await db.scalar(
-            select(SLA).where(
-                SLA.entity_id == user.entity_id,
-                SLA.name == f"{entity_name} Priority {priority} SLA",
-                SLA.is_active.is_(True),
-            )
-        )
         if sla is None:
-            sla = await db.scalar(select(SLA).where(SLA.entity_id == user.entity_id, SLA.is_active.is_(True)).order_by(SLA.id))
-    if requested_sla_id and sla is None:
-        raise HTTPException(status_code=422, detail="SLA is outside your entity or inactive")
-    if sla:
-        ticket.sla_id = sla.id
-        calculate_sla_deadlines(ticket, sla.tto_minutes, sla.ttr_minutes, sla.calendar)
-    from app.services.sla_service import apply_initial_sla
-    await apply_initial_sla(ticket, db, requester_user=user if is_requester else None)
+            raise HTTPException(status_code=422, detail="SLA is outside your entity or inactive")
+    else:
+        if ticket_type.default_sla_id:
+            type_sla = await db.scalar(
+                select(SLA).where(
+                    SLA.id == ticket_type.default_sla_id,
+                    SLA.entity_id == user.entity_id,
+                    SLA.is_active.is_(True),
+                )
+            )
+            if type_sla is not None:
+                candidate_default_sla_id = type_sla.id
+        if candidate_default_sla_id is None:
+            entity_name = await db.scalar(select(Entity.name).where(Entity.id == user.entity_id))
+            priority_sla = await db.scalar(
+                select(SLA).where(
+                    SLA.entity_id == user.entity_id,
+                    SLA.name == f"{entity_name} Priority {priority} SLA",
+                    SLA.is_active.is_(True),
+                )
+            )
+            if priority_sla is not None:
+                candidate_default_sla_id = priority_sla.id
+    from app.services.sla_service import apply_initial_sla, recalculate_ticket_sla
+
+    await apply_initial_sla(
+        ticket,
+        db,
+        requester_user=requester_obj,
+        explicit_sla_id=requested_sla_id,
+        default_sla_id=candidate_default_sla_id,
+        override_priority=selected_priority,
+    )
     rules = await db.scalars(select(BusinessRule).where(BusinessRule.entity_id == user.entity_id, BusinessRule.trigger == "ON_CREATE", BusinessRule.is_active.is_(True)).order_by(BusinessRule.order))
     assigned_group_id: int | None = None
+    rule_set_sla = False
     for rule in rules:
         if conditions_match(ticket, rule.conditions):
             actions = rule.actions
+            rule_priority_changed = False
+            rule_sla_changed = False
             if "set_priority" in actions:
                 ticket.priority = int(actions["set_priority"])
+                rule_priority_changed = True
             if "set_category" in actions:
                 category = await db.scalar(select(Category).where(Category.id == int(actions["set_category"]), Category.entity_id == user.entity_id))
                 if category:
@@ -986,9 +1038,18 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
             if "set_sla" in actions:
                 rule_sla = await db.scalar(select(SLA).where(SLA.id == int(actions["set_sla"]), SLA.entity_id == user.entity_id, SLA.is_active.is_(True)))
                 if rule_sla:
-                    ticket.sla_id = rule_sla.id
-                    calculate_sla_deadlines(ticket, rule_sla.tto_minutes, rule_sla.ttr_minutes, rule_sla.calendar)
-    if selected_priority is not None:
+                    rule_sla_changed = True
+                    rule_set_sla = True
+                    await recalculate_ticket_sla(
+                        ticket,
+                        db,
+                        policy=rule_sla,
+                        matched_tier="Ticket Rule / Automation",
+                        matched_reason=f'Matched Ticket Rule "{rule.name}"',
+                    )
+            if rule_priority_changed and not rule_sla_changed:
+                await recalculate_ticket_sla(ticket, db)
+    if selected_priority is not None and not requested_sla_id and not rule_set_sla:
         ticket.priority = selected_priority
         ticket.urgency, ticket.impact = priority_urgency_impact(selected_priority)
         entity_name = await db.scalar(select(Entity.name).where(Entity.id == user.entity_id))
@@ -999,14 +1060,7 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
                 SLA.is_active.is_(True),
             )
         )
-        if priority_sla is not None:
-            ticket.sla_id = priority_sla.id
-            calculate_sla_deadlines(
-                ticket,
-                priority_sla.tto_minutes,
-                priority_sla.ttr_minutes,
-                priority_sla.calendar,
-            )
+        await recalculate_ticket_sla(ticket, db, policy=priority_sla)
     if assigned_group_id is None and payload.team_id is not None:
         assigned_group_id = payload.team_id
     if assigned_group_id is None and (ticket_type.default_team_id or ticket_type.group_id):
@@ -1052,7 +1106,8 @@ async def create_ticket(payload: TicketCreate, user: CurrentUser, db: DbSession)
     send_associated_notifications.delay(ticket.id, user.id, "created", include_private=False)
     if ticket.assignee_id is not None:
         send_ticket_notification.delay(ticket.id, "assigned")
-    result = ticket_response_data(ticket, user)
+    eval_res = await evaluate_ticket_live(ticket, db)
+    result = ticket_response_data(ticket, user, eval_res)
     if not is_requester:
         result["team_id"] = assigned_group_id
     return result
@@ -1078,7 +1133,7 @@ async def claim_ticket(ticket_id: int, user: CurrentUser, db: DbSession) -> Tick
     await db.commit()
     await db.refresh(ticket)
     dispatch_ticket_update_effects(ticket.id, effects)
-    return ticket
+    return ticket_response_data(ticket, user, await evaluate_ticket_live(ticket, db))
 
 
 @router.post("/tickets/{ticket_id}/assign", response_model=TicketAssignResult)
@@ -1138,7 +1193,7 @@ async def update_ticket(ticket_id: int, payload: TicketUpdate, user: CurrentUser
     await db.commit()
     await db.refresh(ticket)
     dispatch_ticket_update_effects(ticket.id, effects)
-    return ticket_response_data(ticket, user)
+    return ticket_response_data(ticket, user, await evaluate_ticket_live(ticket, db))
 
 
 @router.post("/tickets/bulk", response_model=TicketBulkResult)

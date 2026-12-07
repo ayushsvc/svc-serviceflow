@@ -30,7 +30,8 @@ from app.models import (
 )
 from app.schemas_tickets import TicketBulkUpdate
 from app.services.audit import record_audit
-from app.services.automation import calculate_sla_deadlines, conditions_match
+from app.services.automation import conditions_match
+from app.services.sla_service import recalculate_ticket_sla
 from app.services.content import sanitize_rich_text, sanitize_ticket_description
 from app.services.field_engine import field_role_for_user, get_type_fields, store_field_values, validate_custom_fields
 from app.services.tickets import calculate_priority, priority_urgency_impact, transition_status
@@ -172,11 +173,6 @@ async def _apply_status(
                 pause_seconds = max(0, int(pause_delta.total_seconds()))
                 existing_paused = int(custom.get("paused_time_seconds") or 0)
                 custom["paused_time_seconds"] = existing_paused + pause_seconds
-
-                if ticket.tto_due_at:
-                    ticket.tto_due_at = ticket.tto_due_at + pause_delta
-                if ticket.ttr_due_at:
-                    ticket.ttr_due_at = ticket.ttr_due_at + pause_delta
             except Exception:
                 pass
         values["custom_fields"] = {**values.get("custom_fields", {}), **custom}
@@ -188,6 +184,7 @@ async def _apply_priority_sla(
     user: User,
     priority: int,
 ) -> None:
+    ticket.priority = priority
     entity_name = await db.scalar(select(Entity.name).where(Entity.id == user.entity_id))
     sla = await db.scalar(
         select(SLA).where(
@@ -196,9 +193,7 @@ async def _apply_priority_sla(
             SLA.is_active.is_(True),
         )
     )
-    if sla is not None:
-        ticket.sla_id = sla.id
-        calculate_sla_deadlines(ticket, sla.tto_minutes, sla.ttr_minutes, sla.calendar)
+    await recalculate_ticket_sla(ticket, db, policy=sla)
 
 
 async def apply_ticket_update(
@@ -429,8 +424,11 @@ async def apply_ticket_update(
     for rule in rules:
         if conditions_match(ticket, rule.conditions):
             actions = rule.actions
+            rule_priority_changed = False
+            rule_sla_changed = False
             if "set_priority" in actions:
                 ticket.priority = int(actions["set_priority"])
+                rule_priority_changed = True
             if "set_sla" in actions:
                 sla = await db.scalar(
                     select(SLA).where(
@@ -440,8 +438,16 @@ async def apply_ticket_update(
                     )
                 )
                 if sla:
-                    ticket.sla_id = sla.id
-                    calculate_sla_deadlines(ticket, sla.tto_minutes, sla.ttr_minutes, sla.calendar)
+                    rule_sla_changed = True
+                    await recalculate_ticket_sla(
+                        ticket,
+                        db,
+                        policy=sla,
+                        matched_tier="Ticket Rule / Automation",
+                        matched_reason=f'Matched Ticket Rule "{rule.name}"',
+                    )
+            if rule_priority_changed and not rule_sla_changed:
+                await recalculate_ticket_sla(ticket, db)
 
     if explicit_priority is not None:
         ticket.priority = explicit_priority

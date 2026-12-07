@@ -89,9 +89,27 @@ async def seed_entity_defaults(db: AsyncSession, entity: Entity) -> None:
         db.add(calendar)
         await db.flush()
 
+    default_priorities_config = {
+        f"P{p}": {
+            "response_mins": tto,
+            "resolution_mins": ttr,
+            "ola_mins": max(1, int(ttr * 0.6)),
+        }
+        for p, (tto, ttr) in SLA_TARGETS.items()
+        if p <= 4
+    }
     for priority, (tto_minutes, ttr_minutes) in SLA_TARGETS.items():
         name = f"{entity.name} Priority {priority} SLA"
         existing = await db.scalar(select(SLA).where(SLA.entity_id == entity.id, SLA.name == name))
+        tier_key = f"P{min(priority, 4)}"
+        row_config = {
+            **default_priorities_config,
+            tier_key: {
+                "response_mins": tto_minutes,
+                "resolution_mins": ttr_minutes,
+                "ola_mins": max(1, int(ttr_minutes * 0.6)),
+            },
+        }
         if existing is None:
             db.add(
                 SLA(
@@ -99,10 +117,14 @@ async def seed_entity_defaults(db: AsyncSession, entity: Entity) -> None:
                     entity_id=entity.id,
                     tto_minutes=tto_minutes,
                     ttr_minutes=ttr_minutes,
+                    priorities_config=row_config,
+                    is_default=(priority == 3),
                     calendar_id=calendar.id,
                     calendar=BUSINESS_HOURS,
                 )
             )
+        elif not existing.priorities_config:
+            existing.priorities_config = row_config
 
     standard_breach_codes = [
         ("VENDOR_DELAY", "Vendor Delay", "3rd party hardware supplier or vendor delayed shipment/support."),

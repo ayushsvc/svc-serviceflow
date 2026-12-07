@@ -150,6 +150,21 @@ def get_zoned_parts(dt: datetime, tz_name: str | None) -> dict:
     }
 
 
+def _extract_holiday_dates(holidays_raw: Any) -> set[str]:
+    """Normalize holiday entries (either 'YYYY-MM-DD' strings or {'date': 'YYYY-MM-DD'} dicts) into a set."""
+    dates: set[str] = set()
+    for item in holidays_raw or []:
+        if isinstance(item, str):
+            val = item.strip()
+            if val:
+                dates.add(val)
+        elif isinstance(item, dict):
+            val = str(item.get("date") or "").strip()
+            if val:
+                dates.add(val)
+    return dates
+
+
 def get_day_working_segments(date_str: str, iso_weekday: int, calendar: Any) -> list[tuple[int, int]]:
     """Return active working intervals [(start_min, end_min), ...] in a local day,
     subtracting lunch/shift breaks and holidays.
@@ -157,7 +172,7 @@ def get_day_working_segments(date_str: str, iso_weekday: int, calendar: Any) -> 
     if _cal_get(calendar, "is_24_7"):
         return [(0, 1440)]
 
-    holidays = set(_cal_get(calendar, "holidays") or [])
+    holidays = _extract_holiday_dates(_cal_get(calendar, "holidays"))
     if date_str in holidays:
         return []
 
@@ -467,6 +482,32 @@ def resolve_sla_policy(
     }
 
 
+def resolve_priority_targets(sla: Any, priority_code: str | None = None) -> tuple[int, int, int]:
+    """Resolve (response_mins, resolution_mins, ola_mins) consistently across create, resume, and live eval.
+
+    Accepts both `response_mins`/`resolution_mins` and `response_minutes`/`resolution_minutes`,
+    and falls back to the SLA policy's own `tto_minutes`/`ttr_minutes` when `priorities_config` omits a tier.
+    """
+    default_tto = int(getattr(sla, "tto_minutes", None) or 60)
+    default_ttr = int(getattr(sla, "ttr_minutes", None) or 480)
+    priorities_cfg = getattr(sla, "priorities_config", None) or {}
+    code = priority_code or "P3"
+    p_config = priorities_cfg.get(code)
+    if (not isinstance(p_config, dict) or not p_config) and code == "P5":
+        p_config = priorities_cfg.get("P4")
+    if not isinstance(p_config, dict):
+        p_config = {}
+
+    raw_resp = p_config.get("response_mins") if p_config.get("response_mins") is not None else p_config.get("response_minutes")
+    raw_res = p_config.get("resolution_mins") if p_config.get("resolution_mins") is not None else p_config.get("resolution_minutes")
+    resp_mins = int(raw_resp if raw_resp is not None else default_tto)
+    res_mins = int(raw_res if raw_res is not None else default_ttr)
+
+    raw_ola = p_config.get("ola_mins") if p_config.get("ola_mins") is not None else p_config.get("ola_minutes")
+    ola_mins = int(raw_ola) if raw_ola is not None else max(1, int(res_mins * 0.6))
+    return resp_mins, res_mins, ola_mins
+
+
 def evaluate_ticket_sla(
     ticket: Any,
     sla: Any,
@@ -478,17 +519,8 @@ def evaluate_ticket_sla(
     now = as_utc(now_dt) or datetime.now(UTC)
     holds = hold_intervals or []
 
-    priorities_cfg = getattr(sla, "priorities_config", {}) or {}
     priority_code = getattr(ticket, "priority_code", None) or f"P{getattr(ticket, 'priority', 3)}"
-    p_config = priorities_cfg.get(priority_code) or priorities_cfg.get("P3") or {
-        "response_minutes": getattr(sla, "tto_minutes", 60),
-        "resolution_minutes": getattr(sla, "ttr_minutes", 480),
-        "ola_minutes": 240,
-    }
-
-    response_target_mins = p_config.get("response_minutes", 60)
-    resolution_target_mins = p_config.get("resolution_minutes", 480)
-    ola_target_mins = p_config.get("ola_minutes", int(resolution_target_mins * 0.6))
+    response_target_mins, resolution_target_mins, ola_target_mins = resolve_priority_targets(sla, priority_code)
 
     opened_at = as_utc(getattr(ticket, "opened_at", now))
     eff_start = as_utc(getattr(ticket, "sla_effective_start_at", None)) or get_effective_sla_start(opened_at, calendar)

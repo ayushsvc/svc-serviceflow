@@ -13,6 +13,7 @@ from app.services.sla_engine import (
     get_effective_sla_start,
     get_zoned_parts,
     parse_time_minutes,
+    resolve_priority_targets,
 )
 
 
@@ -204,6 +205,281 @@ class TestSLAEngine(unittest.TestCase):
         eval_breach = evaluate_ticket_sla(ticket, policy, self.standard_calendar, now_dt=now_breach)
         self.assertEqual(eval_breach["sla_health"], "breached")
         self.assertTrue(eval_breach["resolution"]["breached"])
+
+    def test_resolve_priority_targets_accepts_both_key_styles_and_policy_fallback(self):
+        class PolicyShortKeys:
+            tto_minutes = 45
+            ttr_minutes = 300
+            priorities_config = {
+                "P1": {"response_mins": 15, "resolution_mins": 120, "ola_mins": 60},
+            }
+
+        self.assertEqual(resolve_priority_targets(PolicyShortKeys(), "P1"), (15, 120, 60))
+        # Missing tier falls back to policy's own tto_minutes / ttr_minutes instead of hardcoded 60/480
+        self.assertEqual(resolve_priority_targets(PolicyShortKeys(), "P2"), (45, 300, 180))
+
+        class PolicyLongKeys:
+            tto_minutes = 30
+            ttr_minutes = 240
+            priorities_config = {
+                "P2": {"response_minutes": 25, "resolution_minutes": 180, "ola_minutes": 90},
+            }
+
+        self.assertEqual(resolve_priority_targets(PolicyLongKeys(), "P2"), (25, 180, 90))
+        self.assertEqual(resolve_priority_targets(PolicyLongKeys(), "P3"), (30, 240, 144))
+
+    def test_evaluate_ticket_sla_uses_response_mins_and_policy_fallback(self):
+        class ShortKeyPolicy:
+            tto_minutes = 15
+            ttr_minutes = 240
+            priorities_config = {
+                "P1": {"response_mins": 10, "resolution_mins": 90},
+            }
+            warning1_pct = 50.0
+            warning2_pct = 75.0
+            extend_to_eod = False
+
+        class EmptyConfigPolicy:
+            tto_minutes = 15
+            ttr_minutes = 240
+            priorities_config = {}
+            warning1_pct = 50.0
+            warning2_pct = 75.0
+            extend_to_eod = False
+
+        class MockTicket:
+            priority_code = "P1"
+            status = "ASSIGNED"
+            opened_at = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+            sla_effective_start_at = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
+            first_responded_at = None
+            solved_at = None
+            closed_at = None
+
+        now_dt = datetime(2026, 6, 1, 9, 20, tzinfo=UTC)
+        res_short = evaluate_ticket_sla(MockTicket(), ShortKeyPolicy(), self.standard_calendar, now_dt=now_dt)
+        self.assertEqual(res_short["response"]["target_minutes"], 10)
+        self.assertEqual(res_short["resolution"]["target_minutes"], 90)
+        self.assertTrue(res_short["response"]["breached"])
+
+        res_empty = evaluate_ticket_sla(MockTicket(), EmptyConfigPolicy(), self.standard_calendar, now_dt=now_dt)
+        self.assertEqual(res_empty["response"]["target_minutes"], 15)
+        self.assertEqual(res_empty["resolution"]["target_minutes"], 240)
+
+    def test_calendar_schema_defaults_to_iso_weekdays_and_supports_holiday_dicts(self):
+        from app.schemas_sla import WorkdayCalendarCreate
+
+        cal = WorkdayCalendarCreate(name="Mon-Fri Default")
+        self.assertEqual(cal.workdays, [1, 2, 3, 4, 5])
+
+        dict_holiday_cal = {
+            **self.standard_calendar,
+            "holidays": [{"name": "Christmas", "date": "2026-12-25"}],
+        }
+        # 2026-12-25 is a Friday, skipped because it's a holiday dict
+        self.assertEqual(get_day_working_segments("2026-12-25", 5, dict_holiday_cal), [])
+        # Start Thu 2026-12-24 17:00 (30m left) + 60m -> skips Fri holiday + weekend -> Mon 2026-12-28 09:30
+        due = add_working_minutes(datetime(2026, 12, 24, 17, 0, tzinfo=UTC), 60, dict_holiday_cal)
+        self.assertEqual(due, datetime(2026, 12, 28, 9, 30, tzinfo=UTC))
+
+    def test_resume_from_pending_does_not_double_add_wall_clock_delta(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from app.models import Ticket, User
+        from app.services.bulk_tickets import _apply_status
+
+        pending_since = datetime(2026, 6, 5, 17, 0, tzinfo=UTC)
+        original_tto = datetime(2026, 6, 8, 10, 0, tzinfo=UTC)
+        original_ttr = datetime(2026, 6, 8, 17, 0, tzinfo=UTC)
+
+        ticket = Ticket(
+            id=42,
+            entity_id=1,
+            status="PENDING",
+            assignee_id=2,
+            tto_due_at=original_tto,
+            ttr_due_at=original_ttr,
+            custom_fields={"pending_since": pending_since.isoformat(), "paused_time_seconds": 0},
+        )
+        user = User(id=2, entity_id=1, email="tech@example.test", password_hash="x", name="Tech", profile_id=1)
+
+        db = AsyncMock()
+        db.scalar = AsyncMock(return_value=None)
+
+        values = {"status": "ASSIGNED"}
+        with patch("app.services.sla_service.handle_status_sla_transition", new=AsyncMock()) as mocked_transition:
+            asyncio.run(_apply_status(db, ticket, user, values))
+            mocked_transition.assert_awaited_once()
+
+        # Deadlines must remain untouched by raw wall-clock pending_since math (handled exclusively by handle_status_sla_transition)
+        self.assertEqual(ticket.tto_due_at, original_tto)
+        self.assertEqual(ticket.ttr_due_at, original_ttr)
+        self.assertGreaterEqual(values["custom_fields"]["paused_time_seconds"], 0)
+        self.assertNotIn("pending_since", values["custom_fields"])
+
+    def test_ticket_response_data_and_build_sla_state_report_met_and_remaining_minutes(self):
+        from app.api.tickets import ticket_response_data
+        from app.models import Profile, Ticket, User
+        from app.services.sla_service import build_ticket_sla_state
+
+        class MockPolicy:
+            tto_minutes = 30
+            ttr_minutes = 120
+            priorities_config = {"P2": {"response_mins": 30, "resolution_mins": 120}}
+            warning1_pct = 50.0
+            warning2_pct = 75.0
+            extend_to_eod = False
+
+        solved_ticket = Ticket(
+            id=99,
+            title="Solved quickly",
+            description="<p>Done</p>",
+            type="INCIDENT",
+            status="SOLVED",
+            urgency=2,
+            impact=2,
+            priority=2,
+            priority_code="P2",
+            entity_id=1,
+            source="web",
+            requester_id=1,
+            opened_at=datetime(2026, 6, 1, 9, 0, tzinfo=UTC),
+            sla_effective_start_at=datetime(2026, 6, 1, 9, 0, tzinfo=UTC),
+            first_responded_at=datetime(2026, 6, 1, 9, 10, tzinfo=UTC),
+            solved_at=datetime(2026, 6, 1, 9, 45, tzinfo=UTC),
+            tto_due_at=datetime(2026, 6, 1, 9, 30, tzinfo=UTC),
+            ttr_due_at=datetime(2026, 6, 1, 11, 0, tzinfo=UTC),
+            custom_fields={},
+        )
+        profile = Profile(id=1, name="Technician", interface="helpdesk", rights={"*": True})
+        user = User(id=2, entity_id=1, email="tech@example.test", password_hash="x", name="Tech", profile_id=1)
+        user.profile = profile
+
+        eval_res = evaluate_ticket_sla(solved_ticket, MockPolicy(), self.standard_calendar, now_dt=datetime(2026, 6, 1, 10, 0, tzinfo=UTC))
+        self.assertEqual(eval_res["health"], "met")
+        sla_state = build_ticket_sla_state(solved_ticket, eval_res)
+        self.assertEqual(sla_state["health"], "met")
+        self.assertEqual(sla_state["resolution_target_minutes"], 120)
+
+        payload = ticket_response_data(solved_ticket, user, eval_res)
+        self.assertEqual(payload["sla_state"]["health"], "met")
+        self.assertEqual(payload["sla_state"]["resolution_remaining_minutes"], 75.0)
+
+        # Fallback path (without eval_res) should also report 'met' for closed tickets solved before deadline
+        fallback_payload = ticket_response_data(solved_ticket, user)
+        self.assertEqual(fallback_payload["sla_state"]["health"], "met")
+
+    def test_check_sla_breaches_reads_percent_and_preserves_priority_code_on_escalation(self):
+        import asyncio
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from app.models import SLA, Ticket
+        from app.workers.tasks import _check_sla_breaches
+
+        warn_ticket = Ticket(
+            id=101,
+            title="Approaching SLA warning",
+            description="Test",
+            status="ASSIGNED",
+            priority=3,
+            priority_code="P3",
+            entity_id=1,
+            requester_id=1,
+            warn1_triggered=False,
+            warn2_triggered=False,
+            breach_triggered=False,
+            response_breach_triggered=False,
+        )
+        breached_ticket = Ticket(
+            id=102,
+            title="Past SLA deadline",
+            description="Test",
+            status="ASSIGNED",
+            priority=3,
+            priority_code="P3",
+            entity_id=1,
+            requester_id=1,
+            warn1_triggered=True,
+            warn2_triggered=True,
+            breach_triggered=False,
+            response_breach_triggered=False,
+            ttr_due_at=datetime(2026, 6, 1, 17, 0, tzinfo=UTC),
+        )
+        policy = SLA(id=1, name="Default", entity_id=1, auto_escalate_on_breach=True)
+
+        fake_db = AsyncMock()
+        fake_db.scalars = AsyncMock(return_value=[warn_ticket, breached_ticket])
+        fake_db.add = MagicMock()
+        fake_db.commit = AsyncMock()
+
+        @asynccontextmanager
+        async def fake_session_cm():
+            yield fake_db
+
+        async def fake_eval_live(ticket, _db):
+            if ticket.id == 101:
+                return {
+                    "health": "warning_1",
+                    "response": {"breached": False, "percent": 20.0},
+                    "resolution": {"breached": False, "percent": 58.3},
+                    "thresholds": {"warning1_pct": 50.0, "warning2_pct": 75.0},
+                }
+            return {
+                "health": "breached",
+                "response": {"breached": False, "percent": 40.0},
+                "resolution": {"breached": True, "percent": 112.0},
+                "thresholds": {"warning1_pct": 50.0, "warning2_pct": 75.0},
+            }
+
+        with (
+            patch("app.workers.tasks.SessionLocal", fake_session_cm),
+            patch("app.services.sla_service.evaluate_ticket_live", side_effect=fake_eval_live),
+            patch("app.services.sla_service.get_ticket_policy_and_calendar", new=AsyncMock(return_value=(policy, None))),
+            patch("app.workers.tasks.send_ticket_notification") as mock_notify,
+        ):
+            mock_notify.delay = MagicMock()
+            asyncio.run(_check_sla_breaches())
+
+        self.assertTrue(warn_ticket.warn1_triggered)
+        self.assertTrue(breached_ticket.breach_triggered)
+        # Queue priority escalates 3 -> 2, while baseline SLA target tier stays P3
+        self.assertEqual(breached_ticket.priority, 2)
+        self.assertEqual(breached_ticket.priority_code, "P3")
+        audit_entries = [call.args[0] for call in fake_db.add.call_args_list]
+        warn_audit = next(a for a in audit_entries if a.action == "sla_warning_50")
+        self.assertEqual(warn_audit.diff["resolution_pct"], 58.3)
+
+    def test_sla_analytics_excludes_paused_from_breached_and_counts_distinct_breaches(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from app.api.sla import get_sla_analytics
+        from app.models import Ticket, User
+
+        paused_ticket = Ticket(id=1, entity_id=1, status="PENDING", breach_triggered=False, response_breach_triggered=False)
+        resp_only_breach = Ticket(id=2, entity_id=1, status="ASSIGNED", breach_triggered=False, response_breach_triggered=True)
+        closed_ticket = Ticket(id=3, entity_id=1, status="SOLVED", breach_triggered=False, response_breach_triggered=False)
+
+        fake_db = AsyncMock()
+        fake_db.scalars = AsyncMock(return_value=[paused_ticket, resp_only_breach, closed_ticket])
+        user = User(id=1, entity_id=1, email="a@b.test", password_hash="x", name="A", profile_id=1)
+
+        fake_evals = {
+            1: {"is_on_hold": True, "is_closed": False, "response": {"breached": False}, "resolution": {"breached": False, "elapsed_minutes": 30.0}},
+            2: {"is_on_hold": False, "is_closed": False, "response": {"breached": True}, "resolution": {"breached": False, "elapsed_minutes": 40.0}},
+            3: {"is_on_hold": False, "is_closed": True, "response": {"breached": False}, "resolution": {"breached": False, "elapsed_minutes": 90.0}},
+        }
+
+        with patch("app.api.sla.evaluate_tickets_batch", new=AsyncMock(return_value=fake_evals)):
+            result = asyncio.run(get_sla_analytics(user=user, db=fake_db))
+
+        self.assertEqual(result["total_tickets"], 3)
+        self.assertEqual(result["paused_count"], 1)
+        self.assertEqual(result["breached_count"], 0)
+        self.assertEqual(result["on_track_count"], 2)
+        self.assertEqual(result["response_compliance_pct"], 66.7)
+        self.assertEqual(result["resolution_compliance_pct"], 100.0)
+        self.assertEqual(result["compliance_pct"], 66.7)
+        self.assertEqual(result["avg_mttr_minutes"], 90.0)
 
 
 if __name__ == "__main__":

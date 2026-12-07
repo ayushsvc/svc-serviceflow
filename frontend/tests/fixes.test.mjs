@@ -224,3 +224,28 @@ test("19. Main Tickets view excludes CHANGE RFCs by default unless explicitly fi
     "Opening a CHANGE ticket notification should route staff to Change Calendar",
   );
 });
+
+test("20. Ticket table SLA cell uses real solved/closed timestamp, working remainingMinutes, and quickUpdateStatus wires SLAModal", async () => {
+  const { formatTimeRemaining } = await import("../app/lib/slaFormat.ts");
+  // Solved ticket with valid solved timestamp before due date must report Met
+  assert.deepEqual(
+    formatTimeRemaining("2026-06-01T17:00:00Z", "2026-06-01T10:00:00Z", false, true),
+    { text: "Met", status: "met" },
+  );
+  // Solved ticket without solved timestamp must still report Met rather than NaN-Breached
+  assert.deepEqual(
+    formatTimeRemaining("2026-06-01T17:00:00Z", undefined, false, true),
+    { text: "Met", status: "met" },
+  );
+  // Working-minutes remaining overrides wall-clock math cleanly
+  assert.deepEqual(
+    formatTimeRemaining("2026-06-05T17:00:00Z", undefined, false, false, 150, "on_track"),
+    { text: "2h 30m left", status: "on_track" },
+  );
+
+  const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
+  const detailsSrc = fs.readFileSync(path.join(appDir, "components/TicketDetailsTab.tsx"), "utf8");
+  assert.doesNotMatch(pageSrc, /solvedAt=\{[^\}]*"resolved"/, "Must never pass literal 'resolved' into solvedAt");
+  assert.match(pageSrc, /setQuickBreachTarget/, "quickUpdateStatus must open SLAModal on breach-code 400");
+  assert.match(detailsSrc, /slaState\(ticket\.ttr_due_at,\s*ticket\.solved_at \?\? ticket\.closed_at,\s*ticket\.sla_paused\)/);
+});

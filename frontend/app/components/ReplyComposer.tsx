@@ -541,7 +541,7 @@ export default function ReplyComposer({ ticketId, headers, onSent, staff = true 
       onSubmit={send}
     >
       {staff && (
-        <div className="reply-type rich-mode-bar">
+        <div className="reply-type">
           <div className="rich-mode-tabs" role="tablist" aria-label="Update visibility">
             <button
               type="button"
