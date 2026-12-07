@@ -346,7 +346,7 @@ async def assignment_preview(
         sla = await db.scalar(
             select(SLA)
             .where(SLA.entity_id == user.entity_id, SLA.is_active.is_(True))
-            .order_by(SLA.is_default.desc(), SLA.id.asc())
+            .order_by(SLA.id.asc())
         )
     response_target: str | None = None
     fix_target: str | None = None

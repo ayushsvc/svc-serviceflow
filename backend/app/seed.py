@@ -118,7 +118,6 @@ async def seed_entity_defaults(db: AsyncSession, entity: Entity) -> None:
                     tto_minutes=tto_minutes,
                     ttr_minutes=ttr_minutes,
                     priorities_config=row_config,
-                    is_default=(priority == 3),
                     calendar_id=calendar.id,
                     calendar=BUSINESS_HOURS,
                 )

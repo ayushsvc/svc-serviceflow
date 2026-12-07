@@ -421,7 +421,7 @@ async def evaluate_tickets_batch(
         .order_by(SLA.id.asc())
     ))
     slas_by_id = {s.id: s for s in entity_slas}
-    default_sla = next((s for s in entity_slas if s.is_active and s.is_default), None)
+    default_sla = next((s for s in entity_slas if s.is_active and getattr(s, "is_default", False)), None)
     if default_sla is None:
         default_sla = next((s for s in entity_slas if s.is_active), entity_slas[0] if entity_slas else None)
 

@@ -150,14 +150,14 @@ async def get_policy(policy_id: int, user: CurrentUser, db: DbSession) -> SLA:
 @router.post("/sla/policies", response_model=SLAPolicyRead, status_code=status.HTTP_201_CREATED)
 async def create_policy(payload: SLAPolicyCreate, user: CurrentUser, db: DbSession) -> SLA:
     require_admin(user)
-    if payload.is_default:
+    if payload.is_default and hasattr(SLA, "is_default"):
         existing_defaults = list(await db.scalars(
             select(SLA).where(SLA.entity_id == user.entity_id, SLA.is_default.is_(True))
         ))
         for existing in existing_defaults:
             existing.is_default = False
 
-    data = payload.model_dump()
+    data = {k: v for k, v in payload.model_dump().items() if hasattr(SLA, k)}
     priorities_config = data.get("priorities_config") or {}
     p3_target = priorities_config.get("P3", {})
     tto_mins = int(p3_target.get("response_mins") or 60)
@@ -193,7 +193,7 @@ async def update_policy(
         raise HTTPException(status_code=404, detail="SLA policy not found")
 
     update_data = payload.model_dump(exclude_unset=True)
-    if update_data.get("is_default"):
+    if update_data.get("is_default") and hasattr(SLA, "is_default"):
         existing_defaults = list(await db.scalars(
             select(SLA).where(SLA.entity_id == user.entity_id, SLA.is_default.is_(True), SLA.id != policy_id)
         ))
@@ -201,7 +201,8 @@ async def update_policy(
             existing.is_default = False
 
     for key, val in update_data.items():
-        setattr(policy, key, val)
+        if hasattr(policy, key):
+            setattr(policy, key, val)
 
     if "priorities_config" in update_data and policy.priorities_config:
         p3_target = policy.priorities_config.get("P3", {})
