@@ -1223,7 +1223,7 @@ async def add_followup(ticket_id: int, payload: FollowupCreate, user: CurrentUse
     if payload.is_private:
         require_helpdesk(user)
     body = sanitize_rich_text(payload.body)
-    if not rich_text_to_plain(body):
+    if not rich_text_to_plain(body) and "<img " not in body:
         if not payload.expects_attachments:
             raise HTTPException(status_code=422, detail="A reply needs text or at least one attachment")
         body = ""
