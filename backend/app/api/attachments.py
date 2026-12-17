@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from datetime import UTC, datetime
@@ -5,13 +6,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 
 from app.api.tickets import can_update_tickets, scoped_ticket
 from app.deps import CurrentUser, DbSession
 from app.models import Ticket, TicketDocument, User
 from app.core.config import get_settings
+from app.core.storage import S3R2StorageBackend, get_storage, parse_s3_uri
 from app.services.attachments import (
     MAX_FILE_BYTES,
     MAX_FILES_PER_TICKET,
@@ -105,9 +107,60 @@ def effective_content_type(document: TicketDocument) -> str | None:
     return infer_content_type(path, document.filename)
 
 
-def document_view(document: TicketDocument, uploader_name: str | None, user: User, ticket: Ticket) -> dict[str, object]:
+def _remote_target(document: TicketDocument) -> tuple[S3R2StorageBackend, str] | None:
+    parsed = parse_s3_uri(document.path)
+    if parsed is None:
+        return None
+    bucket, key = parsed
+    storage = get_storage()
+    if isinstance(storage, S3R2StorageBackend) and storage.client is not None and storage.bucket == bucket:
+        return storage, key
+    return None
+
+
+def _is_document_available(document: TicketDocument) -> bool:
+    if document.path.startswith("s3://"):
+        target = _remote_target(document)
+        if target is None:
+            return False
+        storage, key = target
+        return storage.exists(key)
+    return locate_stored_file(document)[0] is not None
+
+
+def _read_remote_document(document: TicketDocument, ticket: Ticket) -> bytes:
+    target = _remote_target(document)
+    if target is None:
+        logger.warning(
+            "Remote attachment storage unavailable: document_id=%s ticket_id=%s entity_id=%s",
+            document.id,
+            ticket.id,
+            ticket.entity_id,
+        )
+        raise HTTPException(status_code=404, detail="Not found")
+    storage, key = target
+    content = storage.read(key)
+    if content is None:
+        logger.warning(
+            "Remote attachment missing: document_id=%s ticket_id=%s entity_id=%s",
+            document.id,
+            ticket.id,
+            ticket.entity_id,
+        )
+        raise HTTPException(status_code=404, detail="Not found")
+    return content
+
+
+def document_view(
+    document: TicketDocument,
+    uploader_name: str | None,
+    user: User,
+    ticket: Ticket,
+    *,
+    available: bool | None = None,
+) -> dict[str, object]:
     content_type = effective_content_type(document)
-    missing = locate_stored_file(document)[1] == "missing"
+    is_available = _is_document_available(document) if available is None else available
     return {
         "id": document.id,
         "filename": document.filename,
@@ -118,8 +171,8 @@ def document_view(document: TicketDocument, uploader_name: str | None, user: Use
         "created_at": document.created_at,
         "followup_id": document.followup_id,
         "task_id": document.task_id,
-        "previewable": content_type in PREVIEW_CONTENT_TYPES and locate_stored_file(document)[0] is not None,
-        "file_missing": missing,
+        "previewable": content_type in PREVIEW_CONTENT_TYPES and is_available,
+        "file_missing": not is_available,
         "can_remove": can_remove_document(user, ticket, document),
     }
 
@@ -142,7 +195,15 @@ def stored_file(document: TicketDocument, ticket: Ticket) -> Path:
 async def list_documents(ticket_id: int, user: CurrentUser, db: DbSession) -> list[dict[str, object]]:
     ticket = await scoped_ticket(ticket_id, user, db)
     rows = await list_visible_documents(db, ticket, user)
-    return [document_view(document, name, user, ticket) for document, name in rows]
+    views: list[dict[str, object]] = []
+    for document, name in rows:
+        available = (
+            await asyncio.to_thread(_is_document_available, document)
+            if document.path.startswith("s3://")
+            else _is_document_available(document)
+        )
+        views.append(document_view(document, name, user, ticket, available=available))
+    return views
 
 
 @router.post("/tickets/{ticket_id}/documents", status_code=status.HTTP_201_CREATED)
@@ -169,17 +230,28 @@ async def upload_document(
         raise HTTPException(status_code=422, detail=limit_message(user))
     first_for_reply = followup is not None and await live_document_count(db, ticket.id, followup_id=followup.id) == 0
 
-    try:
-        UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
-    except (PermissionError, OSError):
-        pass
-    path = UPLOAD_ROOT / f"{uuid4().hex}{validated.extension}"
-    path.write_bytes(content)
+    storage = get_storage()
+    remote_key: str | None = None
+    local_path: Path | None = None
+    if isinstance(storage, S3R2StorageBackend):
+        if storage.client is None:
+            raise HTTPException(status_code=503, detail="Object storage is not available")
+        remote_key = f"tickets/{ticket.id}/{uuid4().hex}{validated.extension}"
+        stored_path = await asyncio.to_thread(storage.save, remote_key, content, validated.content_type)
+    else:
+        try:
+            UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+        except (PermissionError, OSError):
+            pass
+        local_path = UPLOAD_ROOT / f"{uuid4().hex}{validated.extension}"
+        local_path.write_bytes(content)
+        stored_path = str(local_path)
+
     try:
         record = TicketDocument(
             ticket_id=ticket.id,
             filename=validated.filename,
-            path=str(path),
+            path=stored_path,
             uploaded_by=user.id,
             content_type=validated.content_type,
             size_bytes=len(content),
@@ -206,7 +278,10 @@ async def upload_document(
         )
         await db.commit()
     except Exception:
-        path.unlink(missing_ok=True)
+        if remote_key is not None and isinstance(storage, S3R2StorageBackend):
+            await asyncio.to_thread(storage.delete, remote_key)
+        elif local_path is not None:
+            local_path.unlink(missing_ok=True)
         raise
     await db.refresh(record)
     if followup is not None and first_for_reply and not followup.is_private and followup.body == "":
@@ -217,13 +292,17 @@ async def upload_document(
         "updated",
         include_private=bool(task is not None or (followup is not None and followup.is_private)),
     )
-    return document_view(record, user.name, user, ticket)
+    return document_view(record, user.name, user, ticket, available=True)
 
 
 @router.get("/tickets/{ticket_id}/documents/{document_id}")
-async def download_document(ticket_id: int, document_id: int, user: CurrentUser, db: DbSession) -> FileResponse:
+async def download_document(ticket_id: int, document_id: int, user: CurrentUser, db: DbSession) -> Response:
     ticket = await scoped_ticket(ticket_id, user, db)
     document = await get_visible_document(db, ticket, user, document_id)
+    if document.path.startswith("s3://"):
+        content = await asyncio.to_thread(_read_remote_document, document, ticket)
+        headers = {"Content-Disposition": content_disposition(document.filename), **PROTECTIVE_HEADERS}
+        return Response(content=content, media_type="application/octet-stream", headers=headers)
     response = FileResponse(stored_file(document, ticket), media_type="application/octet-stream")
     response.headers["Content-Disposition"] = content_disposition(document.filename)
     response.headers.update(PROTECTIVE_HEADERS)
@@ -231,9 +310,16 @@ async def download_document(ticket_id: int, document_id: int, user: CurrentUser,
 
 
 @router.get("/tickets/{ticket_id}/documents/{document_id}/preview")
-async def preview_document(ticket_id: int, document_id: int, user: CurrentUser, db: DbSession) -> FileResponse:
+async def preview_document(ticket_id: int, document_id: int, user: CurrentUser, db: DbSession) -> Response:
     ticket = await scoped_ticket(ticket_id, user, db)
     document = await get_visible_document(db, ticket, user, document_id)
+    if document.path.startswith("s3://"):
+        content = await asyncio.to_thread(_read_remote_document, document, ticket)
+        detected = detect_document_type(content[:16])
+        if detected not in PREVIEW_CONTENT_TYPES:
+            raise HTTPException(status_code=415, detail="Preview is only available for PNG and JPG images")
+        headers = {"Content-Disposition": content_disposition(document.filename, inline=True), **PROTECTIVE_HEADERS}
+        return Response(content=content, media_type=detected, headers=headers)
     path = stored_file(document, ticket)
     with path.open("rb") as handle:
         detected = detect_document_type(handle.read(16))

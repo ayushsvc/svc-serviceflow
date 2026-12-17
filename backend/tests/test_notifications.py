@@ -78,8 +78,10 @@ async def test_notifications_reach_all_associated_users_excluding_uninvolved_adm
     from app.models import Group, GroupMember, TicketActor
 
     monkeypatch.setattr("app.api.tickets.send_ticket_notification.delay", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.api.tickets.send_associated_notifications.delay", lambda *args, **kwargs: None)
     monkeypatch.setattr("app.services.bulk_tickets.send_ticket_notification.delay", lambda *args, **kwargs: None)
     monkeypatch.setattr("app.services.bulk_tickets.send_user_ticket_notification.delay", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.services.bulk_tickets.send_associated_notifications.delay", lambda *args, **kwargs: None)
 
     db = part4["db"]
     entity = part4["entities"]["A"]
@@ -162,3 +164,17 @@ async def test_notifications_reach_all_associated_users_excluding_uninvolved_adm
         item["ticket_id"] == ticket_id and "Update for observer admin" in item["summary"]
         for item in admin_notifs_after
     )
+
+
+async def test_notifications_strip_rich_html_and_label_image_only_replies(part4):
+    ticket_id = await make(part4, status="ASSIGNED", assignee="A_tech")
+    long_html = "<p><strong>Important:</strong> " + ("review details " * 20) + "</p>"
+    await _reply(part4, ticket_id, "A_tech", long_html)
+    await _reply(part4, ticket_id, "A_tech", '<p><img src="/api/v1/tickets/1/documents/2/preview" alt="shot"></p>')
+
+    act_as(part4, "A_requester")
+    items = (await part4["client"].get("/api/v1/notifications")).json()
+    summaries = [item["summary"] for item in items]
+    assert all("<" not in s and ">" not in s for s in summaries)
+    assert any(s.startswith("Important: review details") for s in summaries)
+    assert "Embedded image" in summaries

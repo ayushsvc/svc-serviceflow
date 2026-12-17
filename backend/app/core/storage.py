@@ -5,7 +5,7 @@ import io
 import logging
 import os
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from app.core.config import get_settings
 
@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 class StorageBackend:
-    def save(self, relative_path: str, content: bytes) -> str:
+    def save(self, relative_path: str, content: bytes, content_type: str | None = None) -> str:
         raise NotImplementedError
 
     def read(self, relative_path: str) -> bytes | None:
@@ -56,7 +56,7 @@ class LocalStorageBackend(StorageBackend):
         except (OSError, ValueError):
             return None
 
-    def save(self, relative_path: str, content: bytes) -> str:
+    def save(self, relative_path: str, content: bytes, content_type: str | None = None) -> str:
         target = self._resolve(relative_path)
         if target is None:
             raise ValueError(f"Path traversal detected: {relative_path}")
@@ -107,11 +107,14 @@ class S3R2StorageBackend(StorageBackend):
             logger.warning("boto3 is not installed. S3/R2 storage disabled.")
             self.client = None
 
-    def save(self, relative_path: str, content: bytes) -> str:
+    def save(self, relative_path: str, content: bytes, content_type: str | None = None) -> str:
         if not self.client:
             raise RuntimeError("boto3 client not initialized")
         key = relative_path.lstrip("/")
-        self.client.put_object(Bucket=self.bucket, Key=key, Body=content)
+        kwargs: dict[str, Any] = {"Bucket": self.bucket, "Key": key, "Body": content}
+        if content_type:
+            kwargs["ContentType"] = content_type
+        self.client.put_object(**kwargs)
         return f"s3://{self.bucket}/{key}"
 
     def read(self, relative_path: str) -> bytes | None:
@@ -147,20 +150,47 @@ class S3R2StorageBackend(StorageBackend):
 
 
 _storage: StorageBackend | None = None
+_storage_signature: tuple[object, ...] | None = None
+
+
+def parse_s3_uri(uri: str) -> tuple[str, str] | None:
+    """Parse ``s3://<bucket>/<key>`` URIs while rejecting empty components or path traversal."""
+    if not uri.startswith("s3://"):
+        return None
+    rest = uri[5:]
+    bucket, sep, key = rest.partition("/")
+    if not sep or not bucket or not key:
+        return None
+    parts = [part for part in key.split("/") if part]
+    if not parts or any(part in {".", ".."} for part in parts):
+        return None
+    return bucket, "/".join(parts)
+
+
+def reset_storage() -> None:
+    global _storage, _storage_signature
+    _storage = None
+    _storage_signature = None
 
 
 def get_storage() -> StorageBackend:
-    global _storage
-    if _storage is not None:
-        return _storage
+    global _storage, _storage_signature
 
     settings = get_settings()
     s3_endpoint = getattr(settings, "s3_endpoint_url", None)
     s3_access = getattr(settings, "s3_access_key_id", None)
     s3_secret = getattr(settings, "s3_secret_access_key", None)
     s3_bucket = getattr(settings, "s3_bucket", None)
-
+    s3_region = getattr(settings, "s3_region", "auto")
     secret_val = s3_secret.get_secret_value() if s3_secret else None
+
+    upload_root = os.environ.get("UPLOAD_ROOT") or getattr(settings, "upload_root", "data/documents")
+    if upload_root == "/app/data/documents":
+        upload_root = "data/documents"
+
+    sig = (s3_endpoint, s3_access, secret_val, s3_bucket, s3_region, upload_root)
+    if _storage is not None and _storage_signature == sig:
+        return _storage
 
     if s3_endpoint and s3_access and secret_val and s3_bucket:
         _storage = S3R2StorageBackend(
@@ -168,12 +198,10 @@ def get_storage() -> StorageBackend:
             access_key=s3_access,
             secret_key=secret_val,
             bucket=s3_bucket,
-            region=getattr(settings, "s3_region", "auto"),
+            region=s3_region,
         )
     else:
-        upload_root = os.environ.get("UPLOAD_ROOT") or getattr(settings, "upload_root", "data/documents")
-        if upload_root == "/app/data/documents":
-            upload_root = "data/documents"
         _storage = LocalStorageBackend(root=upload_root)
 
+    _storage_signature = sig
     return _storage

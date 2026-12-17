@@ -191,3 +191,64 @@ def test_production_environment_disables_docs():
     assert app.docs_url is None
     assert app.redoc_url is None
     assert app.openapi_url is None
+
+
+def test_settings_warns_on_local_development_jwt_secret_in_production(caplog):
+    """Verify placeholder local-development-secret emits a warning outside DEBUG without breaking boot before rotation."""
+    with caplog.at_level("WARNING", logger="app.core.config"):
+        Settings(
+            environment="production",
+            debug=False,
+            jwt_secret="local-development-secret-change-this-2026-svc-infosystems",
+        )
+    assert "development placeholder value" in caplog.text
+
+
+def test_client_ip_supports_cidr_and_resists_xff_spoofing(monkeypatch):
+    """Verify trusted proxy CIDR matching and right-to-left XFF extraction prevent IP spoofing."""
+    from types import SimpleNamespace
+    from app.api.auth import _client_ip
+
+    settings = Settings(
+        jwt_secret="unit-test-secret-with-more-than-32-chars!!",
+        trusted_proxy_enabled=True,
+        trusted_proxy_ips="127.0.0.1,10.0.0.0/8,100.64.0.0/10",
+        proxy_shared_secret="worker-shared-secret-value",
+    )
+    monkeypatch.setattr("app.api.auth.get_settings", lambda: settings)
+
+    # 1. Direct untrusted caller cannot spoof X-Forwarded-For or CF-Connecting-IP
+    req_untrusted = SimpleNamespace(
+        client=SimpleNamespace(host="198.51.100.9"),
+        headers={"x-forwarded-for": "1.2.3.4", "cf-connecting-ip": "5.6.7.8"},
+    )
+    assert _client_ip(req_untrusted) == "198.51.100.9"
+
+    # 2. Trusted CGNAT Render proxy with spoofed leftmost XFF picks rightmost untrusted client IP
+    req_trusted_xff = SimpleNamespace(
+        client=SimpleNamespace(host="100.64.12.5"),
+        headers={"x-forwarded-for": "1.2.3.4, 203.0.113.44, 10.1.2.3"},
+    )
+    assert _client_ip(req_trusted_xff) == "203.0.113.44"
+
+    # 3. Trusted proxy + matching X-Proxy-Secret honors CF-Connecting-IP
+    req_cf_secret = SimpleNamespace(
+        client=SimpleNamespace(host="10.0.0.4"),
+        headers={
+            "x-proxy-secret": "worker-shared-secret-value",
+            "cf-connecting-ip": "203.0.113.77",
+            "x-forwarded-for": "203.0.113.77, 172.71.10.2",
+        },
+    )
+    assert _client_ip(req_cf_secret) == "203.0.113.77"
+
+    # 4. Wrong X-Proxy-Secret falls back to rightmost untrusted XFF hop
+    req_wrong_secret = SimpleNamespace(
+        client=SimpleNamespace(host="10.0.0.4"),
+        headers={
+            "x-proxy-secret": "wrong-secret",
+            "cf-connecting-ip": "9.9.9.9",
+            "x-forwarded-for": "9.9.9.9, 172.71.10.2",
+        },
+    )
+    assert _client_ip(req_wrong_secret) == "172.71.10.2"

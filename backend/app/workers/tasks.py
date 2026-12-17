@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import UTC, datetime
 from email.message import EmailMessage
 
@@ -14,8 +15,10 @@ from app.models import AuditLog, NotificationTemplate, RecurringTicket, Ticket, 
 from app.services.content import sanitize_rich_text
 from app.services.email import send_email
 from app.services.tickets import calculate_priority, priority_label
-from app.workers.celery_app import celery_app
+from app.workers.celery_app import DummyCeleryApp, celery_app
 
+logger = logging.getLogger(__name__)
+_background_tasks: set[asyncio.Task[object]] = set()
 _worker_loop: asyncio.AbstractEventLoop | None = None
 
 
@@ -207,7 +210,7 @@ async def _send_ticket_notification(ticket_id: int, event: str) -> None:
         env = SandboxedEnvironment()
         message["Subject"] = env.from_string(template.subject).render(**context)
         message.set_content(env.from_string(template.body_jinja).render(**context))
-        send_email(message)
+        await asyncio.to_thread(send_email, message)
 
 
 async def _send_associated_notifications(
@@ -268,7 +271,7 @@ async def _send_associated_notifications(
             message["To"] = recipient.email
             message["Subject"] = env.from_string(template.subject).render(**context)
             message.set_content(env.from_string(template.body_jinja).render(**context))
-            send_email(message)
+            await asyncio.to_thread(send_email, message)
             sent += 1
         return sent
 
@@ -306,7 +309,7 @@ async def _send_user_ticket_notification(ticket_id: int, user_id: int, event: st
         env = SandboxedEnvironment()
         message["Subject"] = env.from_string(template.subject).render(**context)
         message.set_content(env.from_string(template.body_jinja).render(**context))
-        send_email(message)
+        await asyncio.to_thread(send_email, message)
 
 
 async def _send_associated_notifications(
@@ -367,7 +370,7 @@ async def _send_associated_notifications(
             message["To"] = recipient.email
             message["Subject"] = env.from_string(template.subject).render(**context)
             message.set_content(env.from_string(template.body_jinja).render(**context))
-            send_email(message)
+            await asyncio.to_thread(send_email, message)
             sent += 1
         return sent
 
@@ -443,18 +446,33 @@ async def _nudge_pending_tickets(pending_hours: int = 48) -> list[int]:
     return nudged_ids
 
 
+def _on_background_task_done(task: asyncio.Task[object]) -> None:
+    _background_tasks.discard(task)
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("In-process background task failed: %s", exc)
+
+
 def _safe_schedule(coro):
     try:
         loop = asyncio.get_running_loop()
-        return loop.create_task(coro)
+        task = loop.create_task(coro)
+        _background_tasks.add(task)
+        task.add_done_callback(_on_background_task_done)
+        return task
     except RuntimeError:
         return _run_async(coro)
 
 
-# Native in-process execution for .delay() without needing external Celery workers or Redis brokers
-send_ticket_notification.delay = lambda ticket_id, event, *a, **kw: _safe_schedule(_send_ticket_notification(ticket_id, event))
-send_user_ticket_notification.delay = lambda ticket_id, user_id, event, *a, **kw: _safe_schedule(_send_user_ticket_notification(ticket_id, user_id, event))
-check_sla_breaches.delay = lambda *a, **kw: _safe_schedule(_check_sla_breaches())
-create_recurring_tickets.delay = lambda *a, **kw: _safe_schedule(_create_recurring_tickets())
+if isinstance(celery_app, DummyCeleryApp):
+    # Native in-process execution for .delay() when no external Celery/Redis broker is configured.
+    send_ticket_notification.delay = lambda ticket_id, event, *a, **kw: _safe_schedule(_send_ticket_notification(ticket_id, event))
+    send_user_ticket_notification.delay = lambda ticket_id, user_id, event, *a, **kw: _safe_schedule(_send_user_ticket_notification(ticket_id, user_id, event))
+    send_associated_notifications.delay = lambda ticket_id, actor_id, event, *a, include_private=False, **kw: _safe_schedule(
+        _send_associated_notifications(ticket_id, actor_id, event, include_private=include_private)
+    )
+    check_sla_breaches.delay = lambda *a, **kw: _safe_schedule(_check_sla_breaches())
+    create_recurring_tickets.delay = lambda *a, **kw: _safe_schedule(_create_recurring_tickets())
 
 

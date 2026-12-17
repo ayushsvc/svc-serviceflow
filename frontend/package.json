@@ -6,7 +6,7 @@
     "build": "next build",
     "build:export": "NEXT_OUTPUT=export next build",
     "start": "next start -p 3000",
-    "lint": "next lint"
+    "lint": "tsc --noEmit"
   },
   "dependencies": {
     "@tiptap/extension-image": "^2.11.5",

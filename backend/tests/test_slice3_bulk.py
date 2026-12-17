@@ -3,6 +3,8 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+
+pytestmark = pytest.mark.docker_integration
 from fastapi import Request
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select

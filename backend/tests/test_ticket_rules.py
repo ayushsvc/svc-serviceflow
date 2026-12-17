@@ -21,9 +21,16 @@ def test_solved_can_close() -> None:
     assert result["closed_at"] is not None
 
 
-def test_closed_ticket_cannot_reopen() -> None:
+def test_closed_ticket_reopen_and_invalid_transitions() -> None:
+    reopened = transition_status("CLOSED", "ASSIGNED", True)
+    assert reopened["status"] == "ASSIGNED"
+    assert reopened["closed_at"] is None
     with pytest.raises(HTTPException):
-        transition_status("CLOSED", "ASSIGNED", True)
+        transition_status("CLOSED", "ASSIGNED", False)
+    with pytest.raises(HTTPException):
+        transition_status("CLOSED", "SOLVED", True)
+    with pytest.raises(HTTPException):
+        transition_status("CLOSED", "PENDING", True)
 
 
 def test_custom_priority_matrix_is_used_and_validated() -> None:

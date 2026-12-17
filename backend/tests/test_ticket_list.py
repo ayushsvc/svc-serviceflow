@@ -14,8 +14,52 @@ class _Rows:
     def __init__(self, rows: list[object]) -> None:
         self._rows = rows
 
+    def __iter__(self):
+        return iter(self._rows)
+
     def all(self) -> list[object]:
         return self._rows
+
+
+def _make_mock_ticket(**overrides: object) -> SimpleNamespace:
+    base: dict[str, object] = {
+        "id": 1,
+        "title": "Visible",
+        "description": "Details",
+        "type": "INCIDENT",
+        "status": "NEW",
+        "urgency": 3,
+        "impact": 3,
+        "priority": 3,
+        "priority_code": None,
+        "category_id": None,
+        "entity_id": 1,
+        "source": "web",
+        "requester_id": 10,
+        "assignee_id": None,
+        "opened_at": datetime.now(UTC),
+        "sla_effective_start_at": None,
+        "first_responded_at": None,
+        "solved_at": None,
+        "closed_at": None,
+        "tto_due_at": None,
+        "ttr_due_at": None,
+        "sla_id": None,
+        "sla_matched_tier": None,
+        "sla_matched_reason": None,
+        "warn1_triggered": False,
+        "warn2_triggered": False,
+        "response_breach_triggered": False,
+        "breach_triggered": False,
+        "breach_code": None,
+        "breach_reason": None,
+        "custom_fields": {},
+        "ticket_type_id": None,
+        "deleted_at": None,
+        "flagged": True,
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
 
 
 class _ListDb:
@@ -25,19 +69,16 @@ class _ListDb:
     async def scalar(self, _query: object) -> int:
         return 3
 
+    async def scalars(self, _query: object) -> _Rows:
+        return _Rows([])
+
     async def execute(self, query: object) -> _Rows:
         self.executed.append(query)
         if "groups.id" in str(query):
             return _Rows([])
-        ticket = SimpleNamespace(
-            id=1, title="Visible", description="Details", type="INCIDENT", status="NEW",
-            urgency=3, impact=3, priority=3, category_id=None, entity_id=1, source="web",
-            requester_id=10, assignee_id=None, opened_at=datetime.now(UTC), solved_at=None,
-            closed_at=None, tto_due_at=None, ttr_due_at=None, sla_id=None, custom_fields={},
-            ticket_type_id=None, deleted_at=None, flagged=True,
-        )
+        ticket = _make_mock_ticket()
         requester = SimpleNamespace(name="Requester", is_active=False)
-        return _Rows([(ticket, requester)])
+        return _Rows([(ticket, requester, None)])
 
 
 def _user(interface: str = "helpdesk", entity_id: int = 1) -> SimpleNamespace:
@@ -88,7 +129,11 @@ def test_list_query_bounds_are_rejected() -> None:
 
 
 def test_team_counts_route_is_registered() -> None:
-    assert any(route.path == "/api/v1/tickets/team-counts" for route in app.routes)
+    from app.api.tickets import router as tickets_router
+
+    assert any(getattr(route, "path", None) == "/tickets/team-counts" for route in tickets_router.routes)
+    with TestClient(app) as client:
+        assert client.get("/api/v1/tickets/team-counts").status_code != 404
 
 
 @pytest.mark.asyncio
@@ -167,6 +212,9 @@ class _HttpDb:
     async def scalar(self, query: object) -> int:
         return int(self.user.entity_id == 1 and self.user.id == 10 and self._search_matches_ticket(query))
 
+    async def scalars(self, _query: object) -> _Rows:
+        return _Rows([])
+
     async def execute(self, query: object) -> _Rows:
         if (
             self.user.entity_id != 1
@@ -174,14 +222,13 @@ class _HttpDb:
             or not self._search_matches_ticket(query)
         ):
             return _Rows([])
-        ticket = SimpleNamespace(
-            id=101, title="Entity one ticket", description="Ordinary details", type="INCIDENT", status="NEW",
-            urgency=3, impact=3, priority=3, category_id=None, entity_id=1, source="web",
-            requester_id=10, assignee_id=None, opened_at=datetime.now(UTC), solved_at=None,
-            closed_at=None, tto_due_at=None, ttr_due_at=None, sla_id=None, custom_fields={},
-            ticket_type_id=None, deleted_at=None, flagged=False,
+        ticket = _make_mock_ticket(
+            id=101,
+            title="Entity one ticket",
+            description="Ordinary details",
+            flagged=False,
         )
-        return _Rows([(ticket, SimpleNamespace(name="Entity one requester", is_active=True))])
+        return _Rows([(ticket, SimpleNamespace(name="Entity one requester", is_active=True), None)])
 
 
 def test_http_list_isolation_for_entity_and_requester() -> None:

@@ -1,7 +1,10 @@
+import logging
 from functools import lru_cache
 
 from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
@@ -32,6 +35,7 @@ class Settings(BaseSettings):
     invite_accept_rate_window_seconds: int = 900
     trusted_proxy_enabled: bool = False
     trusted_proxy_ips: str = ""
+    proxy_shared_secret: str | None = None
     upload_root: str = "data/documents"
     s3_endpoint_url: str | None = None
     s3_access_key_id: str | None = None
@@ -73,6 +77,8 @@ class Settings(BaseSettings):
         )
         if not self.debug and (len(self.jwt_secret) < 32 or self.jwt_secret.startswith(("change-this", "replace-"))):
             raise ValueError("JWT_SECRET must be at least 32 characters and non-default outside DEBUG")
+        if not self.debug and self.jwt_secret.startswith("local-development-secret"):
+            logger.warning("JWT_SECRET is using a development placeholder value; rotate it immediately in environment config.")
         if "*" in self.cors_origin_list:
             raise ValueError("CORS_ORIGINS must be an explicit origin allow-list")
         if self.smtp_starttls and self.smtp_use_ssl:
@@ -102,6 +108,25 @@ class Settings(BaseSettings):
     @property
     def trusted_proxy_ip_list(self) -> list[str]:
         return [item.strip() for item in self.trusted_proxy_ips.split(",") if item.strip()]
+
+    def is_trusted_proxy(self, host: str) -> bool:
+        """Return True if *host* matches an exact IP or CIDR range in TRUSTED_PROXY_IPS."""
+        from ipaddress import ip_address, ip_network
+
+        try:
+            addr = ip_address(host.strip())
+        except ValueError:
+            return False
+        for entry in self.trusted_proxy_ip_list:
+            try:
+                if "/" in entry:
+                    if addr in ip_network(entry, strict=False):
+                        return True
+                elif addr == ip_address(entry):
+                    return True
+            except ValueError:
+                continue
+        return False
 
     @property
     def invite_allowed_email_domain_list(self) -> list[str]:

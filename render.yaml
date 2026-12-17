@@ -13,14 +13,18 @@ services:
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: DATABASE_URL
-        value: postgresql+asyncpg://neondb_owner:npg_uCiwcfSeM72X@ep-sweet-hat-bdz1ed5d-pooler.c-8.us-east-2.aws.neon.tech/neondb?ssl=require
+        sync: false
       - key: JWT_SECRET
-        value: local-development-secret-change-this-2026-svc-infosystems
+        sync: false
       - key: REDIS_URL
         value: memory://
       - key: ENVIRONMENT
         value: production
       - key: UPLOAD_ROOT
         value: data/documents
+      - key: TRUSTED_PROXY_ENABLED
+        value: "true"
+      - key: TRUSTED_PROXY_IPS
+        value: 127.0.0.1,10.0.0.0/8,100.64.0.0/10,172.16.0.0/12,192.168.0.0/16
       - key: CORS_ORIGINS
-        value: http://localhost:3000,https://svc-serviceflow.ayush-8a3.workers.dev
+        value: https://svc-serviceflow.ayush-8a3.workers.dev

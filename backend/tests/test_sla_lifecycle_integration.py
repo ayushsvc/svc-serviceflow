@@ -3,8 +3,10 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from fastapi import HTTPException
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
-from app.core.db import SessionLocal, engine
+from app.core.db import db_url
 from app.models import AuditLog, Profile, SLA, SLABreachCode, SLAHoldInterval, Ticket, User, WorkdayCalendar
 from app.services.sla_service import (
     apply_initial_sla,
@@ -19,11 +21,21 @@ from app.workers.tasks import _check_sla_breaches
 
 class TestSLALifecycleIntegration(unittest.IsolatedAsyncioTestCase):
 
+    async def asyncSetUp(self):
+        from app.workers import tasks as worker_tasks
+
+        self._worker_tasks = worker_tasks
+        self._orig_worker_session = worker_tasks.SessionLocal
+        self._test_engine = create_async_engine(db_url, poolclass=NullPool)
+        self._test_session_local = async_sessionmaker(self._test_engine, expire_on_commit=False, class_=AsyncSession)
+        worker_tasks.SessionLocal = self._test_session_local
+
     async def asyncTearDown(self):
-        await engine.dispose()
+        self._worker_tasks.SessionLocal = self._orig_worker_session
+        await self._test_engine.dispose()
 
     async def test_full_ticket_sla_lifecycle(self):
-        async with SessionLocal() as db:
+        async with self._test_session_local() as db:
             # 1. Fetch admin user and standard calendar
             admin = await db.scalar(select(User).where(User.id == 1))
             self.assertIsNotNone(admin)
@@ -145,7 +157,7 @@ class TestSLALifecycleIntegration(unittest.IsolatedAsyncioTestCase):
             await db.rollback()
 
     async def test_background_worker_multi_stage_escalation(self):
-        async with SessionLocal() as db:
+        async with self._test_session_local() as db:
             admin = await db.scalar(select(User).where(User.id == 1))
             # Create a P3 ticket overdue
             overdue_ticket = Ticket(
@@ -170,9 +182,9 @@ class TestSLALifecycleIntegration(unittest.IsolatedAsyncioTestCase):
                 await _check_sla_breaches()
                 await db.refresh(overdue_ticket)
                 self.assertTrue(overdue_ticket.breach_triggered)
-                # P3 auto-escalated to P2
+                # Queue priority escalates to P2 while preserving contracted baseline priority_code (P3)
                 self.assertEqual(overdue_ticket.priority, 2)
-                self.assertEqual(overdue_ticket.priority_code, "P2")
+                self.assertEqual(overdue_ticket.priority_code, "P3")
             finally:
                 await db.delete(overdue_ticket)
                 await db.commit()

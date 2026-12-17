@@ -14,6 +14,7 @@ from app.services.activity import (
     user_associated_ticket_predicate,
 )
 from app.services.attachments import can_see_private_items, live_followup_filter
+from app.services.content import rich_text_to_plain
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
@@ -63,13 +64,15 @@ async def list_notifications(
             followup.body.startswith("<p>Ticket updated (") or followup.body.startswith("Ticket updated (")
         ):
             continue
+        plain_body = rich_text_to_plain(followup.body or "")
+        summary = plain_body or ("Embedded image" if followup.body and "<img " in followup.body else "Attached files")
         items.append({
             "id": f"followup-{followup.id}",
             "ticket_id": ticket.id,
             "ticket_title": ticket.title,
             "kind": "internal" if followup.is_private else "reply",
             "actor_name": author_name,
-            "summary": (followup.body or "Attached files")[:200],
+            "summary": summary[:200],
             "created_at": followup.created_at,
         })
 
@@ -152,7 +155,7 @@ async def list_notifications(
                     "ticket_title": visible_tickets[tid],
                     "kind": formatted["notif_kind"],
                     "actor_name": formatted["actor_name"],
-                    "summary": str(formatted["body"])[:200],
+                    "summary": rich_text_to_plain(str(formatted["body"] or ""))[:200],
                     "created_at": formatted["created_at"],
                 })
 

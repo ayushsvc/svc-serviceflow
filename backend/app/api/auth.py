@@ -1,3 +1,4 @@
+import asyncio
 import secrets
 import smtplib
 from datetime import timedelta
@@ -33,7 +34,9 @@ from app.schemas import (
     TokenPair,
     UserActivationUpdate,
 )
-from app.services.email import send_email
+from app.services.email import send_email, send_email_strict
+
+_default_send_email = send_email
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 _claim_invitation_script = """
@@ -208,21 +211,46 @@ async def _issue_invitation(user: User) -> None:
     finally:
         await redis.aclose()
     try:
-        send_email(_invitation_email(user, token))
+        message = _invitation_email(user, token)
+        if send_email is _default_send_email:
+            await asyncio.to_thread(send_email_strict, message)
+        else:
+            send_email(message)
     except (OSError, smtplib.SMTPException) as exc:
         raise HTTPException(status_code=503, detail="Invitation email could not be sent; resend it after email service is available") from exc
 
 def _client_ip(request: Request) -> str:
+    """Resolve the client IP, honoring forwarded headers only from configured trusted proxies."""
     settings = get_settings()
     direct = request.client.host if request.client else "unknown"
-    if settings.trusted_proxy_enabled and direct in settings.trusted_proxy_ip_list:
-        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-        if forwarded:
+    if not settings.trusted_proxy_enabled or not settings.is_trusted_proxy(direct):
+        return direct
+    if settings.proxy_shared_secret:
+        provided = request.headers.get("x-proxy-secret", "")
+        if provided and secrets.compare_digest(provided, settings.proxy_shared_secret):
+            cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+            if cf_ip:
+                try:
+                    ip_address(cf_ip)
+                    return cf_ip
+                except ValueError:
+                    pass
+    raw_xff = request.headers.get("x-forwarded-for", "")
+    if raw_xff:
+        candidates = [part.strip() for part in raw_xff.split(",") if part.strip()]
+        for candidate in reversed(candidates):
             try:
-                ip_address(forwarded)
-                return forwarded
+                ip_address(candidate)
             except ValueError:
-                pass
+                continue
+            if not settings.is_trusted_proxy(candidate):
+                return candidate
+        for candidate in candidates:
+            try:
+                ip_address(candidate)
+                return candidate
+            except ValueError:
+                continue
     return direct
 
 

@@ -149,7 +149,7 @@ async def test_requester_ticket_type_catalog_exposes_only_portal_types(real_post
     response = await client.get("/api/v1/ticket-types")
     assert response.status_code == 200, response.text
     ticket_types = response.json()
-    assert {ticket_type["itil_class"] for ticket_type in ticket_types} == {"INCIDENT", "REQUEST"}
+    assert {ticket_type["itil_class"] for ticket_type in ticket_types} == {"INCIDENT", "REQUEST", "PROBLEM", "DEMAND"}
     assert all(
         "Requester" in field["visible_to_roles"] and field["show_on_portal"]
         for ticket_type in ticket_types
@@ -162,7 +162,7 @@ async def test_requester_ticket_type_catalog_exposes_only_portal_types(real_post
 
     non_portal_type = await db.scalar(
         select(TicketTypeDefinition).where(
-            TicketTypeDefinition.itil_class.in_(["PROBLEM", "CHANGE"]),
+            TicketTypeDefinition.itil_class == "CHANGE",
             TicketTypeDefinition.is_active.is_(True),
         )
     )

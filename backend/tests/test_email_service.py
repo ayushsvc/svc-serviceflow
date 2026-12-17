@@ -1,3 +1,4 @@
+import smtplib
 from email.message import EmailMessage
 from types import SimpleNamespace
 
@@ -65,3 +66,71 @@ def test_authenticated_smtp_requires_a_tls_mode():
             smtp_username="svc-user",
             smtp_password="svc-password",
         )
+
+
+def test_send_email_strict_raises_while_send_email_logs_non_fatal(monkeypatch, caplog):
+    def failing_smtp(*_args, **_kwargs):
+        raise smtplib.SMTPConnectError(421, b"SMTP unreachable")
+
+    monkeypatch.setattr(
+        email_service,
+        "get_settings",
+        lambda: SimpleNamespace(
+            smtp_use_ssl=False,
+            smtp_host="smtp.example.com",
+            smtp_port=587,
+            smtp_starttls=False,
+            smtp_username=None,
+            smtp_password=None,
+        ),
+    )
+    monkeypatch.setattr(email_service.smtplib, "SMTP", failing_smtp)
+    msg = EmailMessage()
+    msg["To"] = "user@example.com"
+
+    with pytest.raises(smtplib.SMTPConnectError):
+        email_service.send_email_strict(msg)
+
+    with caplog.at_level("WARNING", logger="app.services.email"):
+        email_service.send_email(msg)
+    assert "SMTP email dispatch failed (non-fatal)" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_issue_invitation_surfaces_503_when_smtp_fails(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.api import auth
+
+    fake_redis = AsyncMock()
+    fake_redis.eval = AsyncMock(return_value=1)
+    fake_redis.aclose = AsyncMock()
+    monkeypatch.setattr(auth.Redis, "from_url", lambda *_a, **_kw: fake_redis)
+    monkeypatch.setattr(auth, "send_email", auth._default_send_email)
+
+    def fail_strict(_msg):
+        raise smtplib.SMTPException("SMTP rejected message")
+
+    monkeypatch.setattr(auth, "send_email_strict", fail_strict)
+    user = SimpleNamespace(id=1, name="Test", email="test@example.com", profile=SimpleNamespace(name="Requester"))
+
+    with pytest.raises(auth.HTTPException) as exc_info:
+        await auth._issue_invitation(user)
+    assert exc_info.value.status_code == 503
+    assert "Invitation email could not be sent" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_send_associated_notifications_delay_schedules_in_process_when_dummy_celery(monkeypatch):
+    from app.workers import tasks
+
+    called: list[tuple[int, int | None, str, bool]] = []
+
+    async def fake_associated(ticket_id: int, actor_id: int | None, event: str, *, include_private: bool = False) -> int:
+        called.append((ticket_id, actor_id, event, include_private))
+        return 1
+
+    monkeypatch.setattr(tasks, "_send_associated_notifications", fake_associated)
+    task = tasks.send_associated_notifications.delay(7, 3, "updated", include_private=True)
+    assert task is not None
+    await task
+    assert called == [(7, 3, "updated", True)]
