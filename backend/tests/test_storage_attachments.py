@@ -85,6 +85,7 @@ def test_remote_document_rejects_wrong_bucket_uri(monkeypatch) -> None:
     assert exc.value.status_code == 404
 
 
+@pytest.mark.docker_integration
 @pytest.mark.asyncio
 async def test_upload_list_download_and_preview_via_s3_storage(attachments_http, monkeypatch) -> None:
     s3 = _make_fake_s3("prod-r2")

@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     invite_rate_window_seconds: int = 3600
     invite_accept_rate_limit: int = 10
     invite_accept_rate_window_seconds: int = 900
+    scheduler_enabled: bool = True
+    scheduler_interval_seconds: int = 900
     trusted_proxy_enabled: bool = False
     trusted_proxy_ips: str = ""
     proxy_shared_secret: str | None = None
@@ -98,6 +100,8 @@ class Settings(BaseSettings):
             self.invite_accept_rate_window_seconds,
         ) < 1:
             raise ValueError("Rate limits and rate windows must be positive")
+        if self.scheduler_interval_seconds < 60:
+            raise ValueError("SCHEDULER_INTERVAL_SECONDS must be at least 60")
         self.app_base_url = self.app_base_url.rstrip("/")
         return self
 

@@ -50,15 +50,16 @@ test("2. Ticket types support Problem and Demand Request in helper, RequesterTic
   assert.match(reqForm, /formatTicketTypeLabel/, "RequesterTicketForm must use formatTicketTypeLabel");
 });
 
-test("3 & 4. RichTextEditor does not reset innerHTML on input and keeps Enter/Bold/Italic working", () => {
+test("3 & 4. RichTextEditor preserves cursor on edit via Tiptap lastEmittedHtmlRef and sanitizes HTML", () => {
   const reqForm = fs.readFileSync(path.join(appDir, "components/RequesterTicketForm.tsx"), "utf8");
+  const rteSrc = fs.readFileSync(path.join(appDir, "components/RichTextEditor.tsx"), "utf8");
   const richtextSrc = fs.readFileSync(path.join(appDir, "lib/richtext.ts"), "utf8");
+  assert.match(reqForm, /<RichTextEditor/, "RequesterTicketForm must use RichTextEditor");
   assert.ok(
-    reqForm.includes("lastEmittedHtml"),
-    "RichTextEditor must track internal edits to avoid rewriting innerHTML and jumping cursor upwards",
+    rteSrc.includes("lastEmittedHtmlRef"),
+    "RichTextEditor must track lastEmittedHtmlRef to avoid overwriting editor content on user input",
   );
-  assert.match(reqForm, /styleWithCSS/, "Should enforce semantic b/i tags via styleWithCSS = false");
-  assert.match(reqForm, /aria-pressed/, "Bold/Italic buttons should reflect active pressed state");
+  assert.match(rteSrc, /aria-pressed/, "Formatting controls in RichTextEditor must expose aria-pressed");
   assert.match(richtextSrc, /DIV/, "richtext sanitizer must convert Enter-created DIVs into paragraphs");
 });
 
@@ -167,7 +168,8 @@ test("14. ReplyComposer hides staff-only macros and requester labels on the requ
   const composerSrc = fs.readFileSync(path.join(appDir, "components/ReplyComposer.tsx"), "utf8");
   const pageSrc = fs.readFileSync(path.join(appDir, "page.tsx"), "utf8");
   assert.match(composerSrc, /staff\??:\s*boolean/, "ReplyComposer must accept staff prop");
-  assert.match(composerSrc, /\{staff && \(\s*<div className="reply-type"/, "ReplyComposer must only render staff reply-type/canned macros bar when staff is true");
+  assert.match(composerSrc, /showMacros=\{staff\}/, "ReplyComposer must pass showMacros={staff}");
+  assert.match(composerSrc, /topSlot=\{\s*staff \? \(\s*<div className="reply-type"/, "ReplyComposer must only render staff reply-type bar when staff is true");
   assert.match(pageSrc, /<ReplyComposer[^>]*staff=\{!requesterAccess\}/, "page.tsx must pass staff={!requesterAccess} to ReplyComposer");
 });
 
@@ -248,4 +250,26 @@ test("20. Ticket table SLA cell uses real solved/closed timestamp, working remai
   assert.doesNotMatch(pageSrc, /solvedAt=\{[^\}]*"resolved"/, "Must never pass literal 'resolved' into solvedAt");
   assert.match(pageSrc, /setQuickBreachTarget/, "quickUpdateStatus must open SLAModal on breach-code 400");
   assert.match(detailsSrc, /slaState\(ticket\.ttr_due_at,\s*ticket\.solved_at \?\? ticket\.closed_at,\s*ticket\.sla_paused\)/);
+});
+
+test("21. Cloudflare Worker sets edge security headers and avoids 24/7 keep-alive cron burn", async () => {
+  const wranglerSrc = fs.readFileSync(path.resolve(__dirname, "../wrangler.toml"), "utf8");
+  const workerMod = await import("../worker.js");
+  assert.doesNotMatch(
+    wranglerSrc,
+    /^\s*crons\s*=\s*\[\s*"\*\/10\b/m,
+    "wrangler.toml must not run a 10-minute 24/7 keep-alive cron that burns serverless DB quota",
+  );
+  const res = await workerMod.default.fetch(
+    new Request("https://svc-serviceflow.ayush-8a3.workers.dev/"),
+    {
+      ASSETS: {
+        fetch: async () => new Response("<html>ok</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
+      },
+    },
+  );
+  assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(res.headers.get("X-Frame-Options"), "DENY");
+  assert.match(res.headers.get("Content-Security-Policy") ?? "", /frame-ancestors 'none'/);
+  assert.match(res.headers.get("Strict-Transport-Security") ?? "", /max-age=/);
 });

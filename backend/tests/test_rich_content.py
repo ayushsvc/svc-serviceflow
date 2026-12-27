@@ -55,6 +55,7 @@ def test_plain_text_extracts_table_and_heading_boundaries() -> None:
     assert rich_text_to_plain(html) == "Title Cell 1 Cell 2"
 
 
+@pytest.mark.docker_integration
 @pytest.mark.asyncio
 async def test_requester_can_finalize_initial_description_with_inline_image(attachments_http) -> None:
     ticket_id = await new_ticket(attachments_http)
@@ -80,6 +81,7 @@ async def test_requester_can_finalize_initial_description_with_inline_image(atta
     assert body["custom_fields"]["details"] == body["description"]
 
 
+@pytest.mark.docker_integration
 @pytest.mark.asyncio
 async def test_initial_description_rejects_short_text_and_locks_after_followup(attachments_http) -> None:
     ticket_id = await new_ticket(attachments_http)

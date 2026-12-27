@@ -1,10 +1,27 @@
+function withSecurityHeaders(response) {
+  const headers = new Headers(response.headers);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("X-Frame-Options", "DENY");
+  if (!headers.has("Content-Security-Policy")) {
+    headers.set("Content-Security-Policy", "frame-ancestors 'none'");
+  }
+  headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
-  // Cloudflare Scheduled Cron Trigger: Runs every 10 mins to keep Render warm 24/7
+  // Optional scheduled handler (disabled in wrangler.toml by default to preserve serverless DB quota)
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       fetch("https://svc-serviceflow-backend.onrender.com/health")
-        .then((res) => console.log("Render keep-alive ping status:", res.status))
-        .catch((err) => console.warn("Render keep-alive ping failed:", err))
+        .then((res) => console.log("Render health ping status:", res.status))
+        .catch((err) => console.warn("Render health ping failed:", err))
     );
   },
 
@@ -13,7 +30,8 @@ export default {
     if (url.pathname.startsWith("/api/v1/")) {
       try {
         const backendOrigin = "https://svc-serviceflow-backend.onrender.com";
-        const targetUrl = backendOrigin + url.pathname + url.search;
+        const upstreamPath = url.pathname === "/api/v1/health" ? "/health" : url.pathname;
+        const targetUrl = backendOrigin + upstreamPath + url.search;
         const headers = new Headers(request.headers);
         headers.set("Host", "svc-serviceflow-backend.onrender.com");
         const clientIp = request.headers.get("CF-Connecting-IP") || request.headers.get("x-real-ip");
@@ -46,10 +64,11 @@ export default {
     if (env.ASSETS) {
       const response = await env.ASSETS.fetch(request);
       if (response.status === 404 && !url.pathname.includes(".")) {
-        return env.ASSETS.fetch(new Request(new URL("/", request.url), request));
+        const fallback = await env.ASSETS.fetch(new Request(new URL("/", request.url), request));
+        return withSecurityHeaders(fallback);
       }
-      return response;
+      return withSecurityHeaders(response);
     }
-    return new Response("Frontend assets loading...", { status: 200 });
+    return withSecurityHeaders(new Response("Frontend assets loading...", { status: 200 }));
   },
 };
