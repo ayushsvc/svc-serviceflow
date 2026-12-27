@@ -254,12 +254,16 @@ test("20. Ticket table SLA cell uses real solved/closed timestamp, working remai
 
 test("21. Cloudflare Worker sets edge security headers and avoids 24/7 keep-alive cron burn", async () => {
   const wranglerSrc = fs.readFileSync(path.resolve(__dirname, "../wrangler.toml"), "utf8");
+  const edgeHeadersSrc = fs.readFileSync(path.resolve(__dirname, "../public/_headers"), "utf8");
   const workerMod = await import("../worker.js");
   assert.doesNotMatch(
     wranglerSrc,
     /^\s*crons\s*=\s*\[\s*"\*\/10\b/m,
     "wrangler.toml must not run a 10-minute 24/7 keep-alive cron that burns serverless DB quota",
   );
+  assert.match(edgeHeadersSrc, /X-Content-Type-Options:\s*nosniff/);
+  assert.match(edgeHeadersSrc, /X-Frame-Options:\s*DENY/);
+  assert.match(edgeHeadersSrc, /Content-Security-Policy:\s*frame-ancestors 'none'/);
   const res = await workerMod.default.fetch(
     new Request("https://svc-serviceflow.ayush-8a3.workers.dev/"),
     {
